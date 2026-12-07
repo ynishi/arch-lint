@@ -21,6 +21,16 @@
 //! belongs to no scope contributes nothing, and a reference that stays
 //! inside one scope is not an edge. Every declared scope is a node even when
 //! nothing points at or from it.
+//!
+//! An inline path is also followed through the names the file's `use`
+//! declarations bind: with `use crate::infra;` in scope, `infra::db::connect()`
+//! is the path `crate::infra::db::connect`. The site keeps the path as written.
+//! Names a `use` does not bind (glob imports, re-exports, type aliases,
+//! macros) are not followed. When the `use` line itself recorded a site for the
+//! name, the places the name is used add none: a graph site carries no rule, so
+//! an `allow` on the `use` line could not be carried over to them. A name that
+//! the `use` line reaches in a scope the file belongs to, or in no scope, is
+//! followed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -205,13 +215,24 @@ impl ScopeGraph {
         self.nodes.insert(scope);
     }
 
+    /// Whether the graph accepts an edge `from → to`.
+    ///
+    /// The graph describes dependencies between scopes, not within them, so
+    /// the one thing it refuses is an edge from a scope to itself.
+    /// [`ScopeGraph::add_edge`] drops what this refuses, and the collector asks
+    /// it before building a site, so the rule is written only here.
+    #[must_use]
+    pub(crate) fn admits(from: &ScopeName, to: &ScopeName) -> bool {
+        from != to
+    }
+
     /// Records one reference from `from` to `to`.
     ///
     /// Both endpoints become nodes. A reference inside one scope
     /// (`from == to`) is ignored: the graph describes dependencies between
     /// scopes, not within them.
     pub fn add_edge(&mut self, from: ScopeName, to: ScopeName, site: EdgeSite) {
-        if from == to {
+        if !Self::admits(&from, &to) {
             return;
         }
         self.nodes.insert(from.clone());
@@ -415,5 +436,26 @@ mod tests {
             .with_allow_directive(DirectiveSource::Scope, directive("acyclic"));
         let (source, _) = site.allow_directive("acyclic").expect("recorded");
         assert_eq!(source, DirectiveSource::Scope);
+    }
+
+    #[test]
+    fn admits_refuses_only_an_edge_to_the_same_scope() {
+        assert!(!ScopeGraph::admits(&name("a"), &name("a")));
+        assert!(ScopeGraph::admits(&name("a"), &name("b")));
+        assert!(ScopeGraph::admits(&name("b"), &name("a")));
+    }
+
+    #[test]
+    fn add_edge_keeps_exactly_the_edges_admits_accepts() {
+        for (from, to) in [("a", "a"), ("a", "b"), ("b", "a")] {
+            let mut g = ScopeGraph::new();
+            g.add_edge(name(from), name(to), site(1, EdgeKind::Use));
+
+            assert_eq!(
+                g.has_edge(&name(from), &name(to)),
+                ScopeGraph::admits(&name(from), &name(to)),
+                "{from} -> {to}"
+            );
+        }
     }
 }

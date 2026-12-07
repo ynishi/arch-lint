@@ -9,7 +9,8 @@
 //! implementations that analyze `syn` ASTs. One submodule per rule kind; this
 //! module holds the re-exports and the helpers shared by two or more of them.
 //! Analysis parts a rule is built on live beside them: `use_bindings` resolves
-//! the names a file's `use` declarations bring into scope.
+//! the names a file's `use` declarations bring into scope, and `binding_walk`
+//! walks a file for the rules that read paths against those names.
 
 use quote::ToTokens;
 use syn::spanned::Spanned;
@@ -20,6 +21,7 @@ use crate::types::{Location, Severity, Violation};
 
 mod acyclic;
 mod allow_dep;
+mod binding_walk;
 mod collect;
 mod deny_attr;
 mod graph_suppress;
@@ -180,8 +182,9 @@ fn group_self_binding(parent: &str, alias: Option<String>) -> Option<UseBinding>
 /// nested inside generic arguments are visited separately by syn.
 ///
 /// The string is the path as written. Resolving the name it starts with
-/// through the file's `use` declarations, for restrict-use, is done by
-/// `use_bindings::UseBindings`.
+/// through the file's `use` declarations is done by
+/// `use_bindings::UseBindings`, which `restrict-use` reads directly and the
+/// scope rules read through `scope_dep::resolve_inline_target`.
 pub(crate) fn inline_path_to_string(path: &syn::Path) -> Option<String> {
     if path.segments.len() < 2 {
         return None;

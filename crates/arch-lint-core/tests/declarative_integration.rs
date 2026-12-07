@@ -20,6 +20,10 @@ fn bindings_fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/declarative_bindings")
 }
 
+fn scope_bindings_fixture_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/declarative_scope_bindings")
+}
+
 fn suppression_fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/declarative_suppression")
 }
@@ -519,6 +523,62 @@ fn restrict_use_resolves_names_bound_by_use() {
     assert_eq!(found, expected, "{:#?}", result.violations);
 }
 
+/// `[[deny-scope-dep]]` follows the names a `use` binds: with a scope narrower
+/// than the module that is imported, `use crate::infra;` reaches no scope and
+/// the path through the name (`infra::db::connect`) is the reference that is
+/// reported. Where the `use` line itself reaches the scope it is the one report
+/// and the name used after it adds none.
+#[test]
+fn scope_dep_follows_inline_paths_through_names_bound_by_use() {
+    let root = scope_bindings_fixture_root();
+    let toml_content = std::fs::read_to_string(root.join("arch-lint.toml")).unwrap();
+    let (config, rules) = load_config_and_rules(&toml_content);
+
+    let mut builder = Analyzer::builder().root(&root).config(config);
+    for rule in rules {
+        builder = builder.rule_box(rule);
+    }
+    let result = builder.build().unwrap().analyze().unwrap();
+
+    let mut found: Vec<(String, usize)> = result
+        .violations
+        .iter()
+        .map(|v| {
+            (
+                v.location.file.to_string_lossy().replace('\\', "/"),
+                v.location.line,
+            )
+        })
+        .collect();
+    found.sort();
+
+    assert_eq!(
+        found,
+        [
+            // The `use` line reaches the scope: one report, the call adds none.
+            ("src/domain/other.rs".to_string(), 1),
+            // The `use` line reaches no scope: the call is the report.
+            ("src/domain/service.rs".to_string(), 4),
+        ],
+        "{:#?}",
+        result.violations
+    );
+
+    let inline = result
+        .violations
+        .iter()
+        .find(|v| v.location.file.ends_with("service.rs"))
+        .expect("the inline path is reported");
+    assert_eq!(inline.code, "ALD003");
+    assert!(
+        inline
+            .message
+            .contains("`infra::db::connect` (resolves to `crate::infra::db::connect`)"),
+        "{}",
+        inline.message
+    );
+}
+
 #[test]
 fn layering_violation_points_at_the_upward_import() {
     let root = patterns_fixture_root();
@@ -664,7 +724,7 @@ fn has_violations_at_respects_severity() {
 // and `src/app/handler.rs` belongs to no declared scope.
 
 mod scope_graph {
-    use super::fixture_root;
+    use super::{fixture_root, scope_bindings_fixture_root};
     use arch_lint_core::declarative::graph::EdgeKind;
     use arch_lint_core::declarative::model::ScopeName;
     use arch_lint_core::declarative::{self, model::DeclarativeConfig};
@@ -766,6 +826,43 @@ paths = ["src/infra/**"]
         assert_eq!(sites.len(), 1, "exactly one inline site: {sites:#?}");
         assert_eq!(sites[0].kind, EdgeKind::Inline);
         assert_eq!(sites[0].path, "crate::infra::db::connect");
+    }
+
+    /// The graph follows the names a `use` binds too: the scope `infra-db` is
+    /// narrower than the module `service.rs` imports, so its one `Inline` site
+    /// is the path through the name, recorded as written; `other.rs`'s `use`
+    /// line reaches the scope and is its one `Use` site.
+    #[test]
+    fn scope_graph_records_inline_paths_through_names_bound_by_use() {
+        let root = scope_bindings_fixture_root();
+        let toml_content = std::fs::read_to_string(root.join("arch-lint.toml"))
+            .expect("fixture TOML should exist");
+        let config = Arc::new(
+            declarative::load_config_from_toml(&toml_content).expect("fixture config should parse"),
+        );
+        let graph = Analyzer::builder()
+            .root(&root)
+            .declarative(config)
+            .build()
+            .expect("analyzer should build")
+            .scope_graph()
+            .expect("scope graph should build");
+
+        let sites = graph.sites(&name("domain"), &name("infra-db"));
+        let mut found: Vec<(EdgeKind, &str, usize)> = sites
+            .iter()
+            .map(|s| (s.kind, s.path.as_str(), s.location.line))
+            .collect();
+        found.sort();
+
+        assert_eq!(
+            found,
+            [
+                (EdgeKind::Use, "crate::infra::db", 1),
+                (EdgeKind::Inline, "infra::db::connect", 4),
+            ],
+            "{sites:#?}"
+        );
     }
 
     /// A `ProjectRule` reachable only through `ctx.scope_graph()` sees the
