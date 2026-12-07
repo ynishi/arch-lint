@@ -10,6 +10,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **The scope rules (`[[deny-scope-dep]]` ALD003, `[[layering]]` ALD004) and
+  the scope graph (ALD009-ALD011, `arch-lint graph`) now follow references to
+  other packages under the analyzer root.** A path that starts with the name a
+  package's `Cargo.toml` gives another package under the root — its library
+  crate name, or the key of a renamed dependency, including one inherited with
+  `workspace = true` — resolves to that package's `src/`, so one config at a
+  workspace root can layer its member crates: `use app_infra::db::Pool;`,
+  `app_infra::db::connect()`, `::app_infra::db::connect()`, a name bound by
+  `use app_infra as infra;` or `extern crate`, and `Self` in
+  `impl Tr for app_infra::Pool`. `src/` sees `[dependencies]`, `tests/`,
+  `examples/` and `benches/` also see `[dev-dependencies]`, and the build
+  script sees `[build-dependencies]` (each with its `[target.*]` form). A name
+  is not followed when the file declares or imports it, or when something in
+  scope could bring it in: a glob import of the crate's own modules
+  (`use crate::prelude::*;`, `use helpers::*;`) hides the name of a path in
+  code (`use` lines are still followed, since rustc stops a `use` line whose
+  first segment a glob and a dependency both name), and an item macro with a
+  glob import inside counts as such a glob; an item macro whose tokens contain
+  the name other than as the start of a path
+  (`cfg_if! { .. mod app_infra; }`), or an `include!`-like macro, hides it
+  everywhere. Globs of external crates (`use std::io::prelude::*;`) and of an
+  enum's variants do not stop it. A reference skipped this way is logged at
+  debug level. Packages of edition 2015 (including those with no
+  `edition`), version-only and git dependencies, and crates outside the
+  analyzer root are not followed. Existing projects get new reports only for
+  such references. See `docs/declarative-rules.md` for what is not followed.
+
+- **The scope rules (`[[deny-scope-dep]]` ALD003, `[[layering]]` ALD004) and
   the scope graph (ALD009-ALD011, `arch-lint graph`) now follow the names a
   `use` binds, so `use crate::infra;` followed by `infra::db::connect()` is
   the path `crate::infra::db::connect`.** Inline paths were resolved only as

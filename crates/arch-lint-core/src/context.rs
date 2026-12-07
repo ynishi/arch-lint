@@ -1,7 +1,7 @@
 //! Context types for rule execution.
 
-use crate::crate_roots::CrateRoots;
 use crate::declarative::graph::ScopeGraph;
+use crate::packages::{PackageRef, Packages, PathOrigin, SOURCE_DIR};
 use std::path::{Path, PathBuf};
 
 /// Context provided to per-file rules.
@@ -35,9 +35,9 @@ pub struct FileContext<'a> {
     pub module_path: Vec<String>,
     /// Path relative to the project root.
     pub relative_path: PathBuf,
-    /// Directory of the package the file belongs to, relative to the project
-    /// root; empty when it is the project root itself.
-    crate_root: PathBuf,
+    /// The package the file belongs to; `None` when no package found under
+    /// the project root contains it.
+    package: Option<PackageRef<'a>>,
 }
 
 impl<'a> FileContext<'a> {
@@ -61,21 +61,32 @@ impl<'a> FileContext<'a> {
             is_test,
             module_path,
             relative_path,
-            crate_root: PathBuf::new(),
+            package: None,
         }
     }
 
-    /// Places the file in the package at the root `roots` finds for it and
-    /// recomputes [`FileContext::module_path`] relative to that package.
+    /// Places the file in the package `packages` finds for it and recomputes
+    /// [`FileContext::module_path`] relative to that package.
     #[must_use]
-    pub(crate) fn with_crate_roots(mut self, roots: &CrateRoots) -> Self {
-        let crate_root = roots.crate_root_for(&self.relative_path);
-        // `new` already computed the module path for the analyzer root.
-        if !crate_root.as_os_str().is_empty() {
-            self.crate_root = crate_root.to_path_buf();
-            self.module_path = Self::compute_module_path(&self.relative_path, &self.crate_root);
+    pub(crate) fn with_packages(mut self, packages: &'a Packages) -> Self {
+        self.package = packages.package_for(&self.relative_path);
+        if let Some(package) = self.package {
+            self.module_path = Self::compute_module_path(&self.relative_path, package.dir());
         }
         self
+    }
+
+    /// Where the paths of this file start from: the package and target it is
+    /// part of, or the analyzer root when it is in no package.
+    #[must_use]
+    pub(crate) fn path_origin(&self) -> PathOrigin<'a> {
+        match self.package {
+            Some(package) => PathOrigin::Package {
+                package,
+                target: package.target_of(&self.relative_path),
+            },
+            None => PathOrigin::Dir(Path::new("")),
+        }
     }
 
     /// Directory of the package the file belongs to, relative to the project
@@ -83,7 +94,7 @@ impl<'a> FileContext<'a> {
     /// belongs to no package found under it).
     #[must_use]
     pub fn crate_root(&self) -> &Path {
-        &self.crate_root
+        self.path_origin().crate_root()
     }
 
     /// [`FileContext::module_path`] without the leading `crate`, e.g.
@@ -149,7 +160,7 @@ impl<'a> FileContext<'a> {
             })
             .collect();
 
-        if segments.first().map(String::as_str) != Some("src") {
+        if segments.first().map(String::as_str) != Some(SOURCE_DIR) {
             return Vec::new();
         }
         segments.remove(0);
@@ -350,14 +361,15 @@ mod tests {
     }
 
     #[test]
-    fn test_with_crate_roots_recomputes_the_module_path() {
-        let roots = CrateRoots::new([PathBuf::from("crates/a")]);
+    fn test_with_packages_recomputes_the_module_path() {
+        let manifest = crate::manifest::parse("[package]\nname = \"a\"\n").expect("manifest");
+        let packages = Packages::link(&[(PathBuf::from("crates/a"), manifest)]).packages;
         let path = Path::new("/ws/crates/a/src/domain/mod.rs");
         let ctx = FileContext::new(path, "", Path::new("/ws"));
         assert!(ctx.module_path.is_empty());
         assert_eq!(ctx.crate_root(), Path::new(""));
 
-        let ctx = ctx.with_crate_roots(&roots);
+        let ctx = ctx.with_packages(&packages);
         assert_eq!(ctx.crate_root(), Path::new("crates/a"));
         assert_eq!(ctx.module_path, vec!["crate", "domain"]);
         assert_eq!(

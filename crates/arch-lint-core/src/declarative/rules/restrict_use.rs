@@ -13,7 +13,7 @@ use crate::types::{Location, Violation};
 use super::allow_scope::ItemScope;
 use super::binding_walk::{walk_file, PathSink, WalkCtx};
 use super::suppress::ScopeMark;
-use super::use_bindings::{Checked, Resolution};
+use super::use_bindings::{Checked, Resolution, TargetPath};
 use super::{expand_use_tree, inline_path_to_string, Decision, Suppressions};
 
 const RESTRICT_USE_NAME: &str = "restrict-use";
@@ -177,7 +177,7 @@ impl PathSink for RestrictUseVisitor<'_> {
         // so this never double-reports an import already flagged above.
         if let Some(spelled) = inline_path_to_string(node) {
             // Resolved on first need: most paths are denied by no rule.
-            let mut imported: Option<Option<(Checked, String)>> = None;
+            let mut imported: Option<Option<(Checked, TargetPath)>> = None;
             for (index, rule) in self.applicable.iter().enumerate() {
                 if !rule.check_inline() {
                     continue;
@@ -192,15 +192,15 @@ impl PathSink for RestrictUseVisitor<'_> {
                 } else if let Some((_, full)) = imported
                     .get_or_insert_with(|| match at.bindings().resolve(node) {
                         Resolution::Imported { decided, full } => Some((decided, full)),
-                        Resolution::Local | Resolution::Unbound => None,
+                        Resolution::Local | Resolution::Written(_) => None,
                     })
                     .as_ref()
                     .filter(|(decided, full)| {
                         !decided.iter().any(|line| rule.mentions(line.as_written()))
-                            && rule.is_denied(full)
+                            && rule.is_denied(full.path())
                     })
                 {
-                    format!("`{spelled}` (resolves to `{full}`)")
+                    format!("`{spelled}` (resolves to `{}`)", full.path())
                 } else {
                     continue;
                 };
@@ -1142,5 +1142,17 @@ mod tests {
         // A path written out is matched as written first, and still is.
         let written = "mod m { pub struct T; }\nmod tests {\n    use super::*;\n    fn y() { let _ = m::T::f(); }\n}";
         assert_eq!(check_names(&["m::T::f"], &[], written).len(), 1);
+    }
+
+    /// A `use x;` in a block, over a `use crate::a::x;` of its module: the first
+    /// binding of `x` is the block's, which is the path `x`, so `x::f()` is
+    /// matched as `x::f` and not as `crate::a::x::f` (as before names of a
+    /// crate were told apart from names of the file).
+    #[test]
+    fn import_of_the_name_itself_in_a_block_is_the_binding_over_an_outer_one() {
+        let code = "use crate::a::x;\nfn f() { use x; let _ = x::f(); }";
+
+        assert!(check_names(&["crate::a::x::f"], &[], code).is_empty());
+        assert_eq!(check_names(&["x::f"], &[], code).len(), 1);
     }
 }

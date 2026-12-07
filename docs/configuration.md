@@ -143,7 +143,8 @@ baseline stale until it is rewritten with `--update-baseline`.
 `Cargo.toml` discovery is limited to `root` as well. When `root` is inside a
 Cargo package, the package's manifest is not seen: module paths are no longer
 crate-relative, `crate::` / `self::` / `super::` references are not resolved
-to the package's `src/`, and rules that read `Cargo.toml` do not see it. See
+to the package's `src/`, references to the other packages it depends on are
+not followed, and rules that read `Cargo.toml` do not see it. See
 [How scope paths resolve](declarative-rules.md#how-scope-paths-resolve). Such a
 `root` is logged as a warning, which the CLI shows; `check!()` installs no
 tracing subscriber, so it does not.

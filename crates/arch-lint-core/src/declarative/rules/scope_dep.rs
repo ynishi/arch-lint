@@ -7,14 +7,17 @@ use syn::spanned::Spanned;
 
 use crate::context::FileContext;
 use crate::declarative::model::{DeclarativeConfig, ScopeDep, ScopeName};
+use crate::packages::{ExternLookup, PathOrigin, SOURCE_DIR};
 use crate::rule::Rule;
 use crate::types::{Location, Violation};
 
 use super::allow_scope::ItemScope;
 use super::binding_walk::{walk_file, PathSink, WalkCtx};
 use super::suppress::ScopeMark;
-use super::use_bindings::Resolution;
-use super::{expand_use_tree, inline_path_to_string, is_relative_path, Decision, Suppressions};
+use super::use_bindings::{Head, HiddenBy, Resolution, TargetPath};
+use super::{
+    expand_use_tree, inline_path_to_string, is_relative_path, Decision, ResolvedUse, Suppressions,
+};
 
 const SCOPE_DEP_NAME: &str = "deny-scope-dep";
 const SCOPE_DEP_CODE: &str = "ALD003";
@@ -30,6 +33,11 @@ const SCOPE_DEP_CODE: &str = "ALD003";
 /// `super::` paths are resolved against the package the referencing file
 /// belongs to ([`FileContext::crate_root`]), so one config at a workspace root
 /// covers its member crates (`crates/core/src/domain/**`).
+///
+/// A path that starts with the name another package under the root has for the
+/// referencing package (`use app_infra::db::Pool;`, `app_infra::db::connect()`)
+/// is resolved against that package's `src/`, when nothing in the file can be
+/// that name (see `UseBindings` and `docs/declarative-rules.md`).
 ///
 /// Inline path checking can be disabled per rule with `check-inline = false`.
 ///
@@ -48,14 +56,17 @@ const SCOPE_DEP_CODE: &str = "ALD003";
 ///
 /// # Limitations (v1)
 ///
-/// - Resolves `crate::`, `self::` and `super::` paths; bare paths
-///   (`use infra::db;`, edition-2015 style), cross-crate paths
-///   (`use other_crate::...`, `use app_infra as infra;`) and `pub use`
+/// - Resolves `crate::`, `self::` and `super::` paths, and paths that start
+///   with the name of another package under the root; bare paths of the
+///   referencing package's own modules (`use infra::db;`, edition-2015 style),
+///   packages outside the root, version or git dependencies and `pub use`
 ///   re-export chasing are not followed
 /// - Names a `use` binds are followed for inline paths only as far as
 ///   `UseBindings` goes: glob imports other than `use super::*;` at the top of
 ///   a module, re-exports, type aliases, qualified self types and the inside of
-///   macros are not. Only the type namespace is
+///   macros are not (a glob of the crate's own modules, or an item macro, makes
+///   the names it could bring unseen, so a path that starts with one of them is
+///   not taken to be another package). Only the type namespace is
 ///   tracked, and for a name imported twice the first import wins, so with
 ///   `use crate::app::db;` (a function) before `use crate::infra::db;` (a
 ///   module), `db::pool::connect()` resolves to `crate::app::db::pool::connect`
@@ -133,6 +144,8 @@ impl Rule for ScopeDepRule {
 /// the violations are reported under.
 pub(super) struct ScopeDepVisitor<'a> {
     pub(super) ctx: &'a FileContext<'a>,
+    /// Where the paths of the file start from (`ctx.path_origin()`, made once).
+    origin: PathOrigin<'a>,
     pub(super) config: &'a DeclarativeConfig,
     pub(super) applicable: Vec<&'a ScopeDep>,
     pub(super) code: &'static str,
@@ -155,6 +168,7 @@ impl<'a> ScopeDepVisitor<'a> {
     ) -> Self {
         Self {
             ctx,
+            origin: ctx.path_origin(),
             config,
             applicable,
             code,
@@ -186,7 +200,10 @@ impl<'a> ScopeDepVisitor<'a> {
 /// vec. `self::` and `super::` paths are rewritten to a `crate::` path by
 /// [`resolve_relative_target_scopes`] before reaching here — calling this
 /// function directly with a `self::` / `super::` path also returns an empty
-/// vec, since it does not have the current module to rewrite against.
+/// vec, since it does not have the current module to rewrite against. So does
+/// a path that starts with the name of another package: it is the caller's
+/// ([`resolve_relative_target_scopes`]) to turn it into a `crate::` path of
+/// that package, with the package's own `crate_root`.
 pub(super) fn resolve_target_scopes<'a>(
     config: &'a DeclarativeConfig,
     crate_root: &std::path::Path,
@@ -201,7 +218,7 @@ pub(super) fn resolve_target_scopes<'a>(
         return vec![];
     };
 
-    let mut module_dir = crate_root.join("src");
+    let mut module_dir = crate_root.join(SOURCE_DIR);
     module_dir.extend(parents);
 
     // Try both module layout conventions:
@@ -265,23 +282,54 @@ fn rewrite_relative_path(path: &str, current_module: &[String]) -> Option<String
     }
 }
 
-/// Resolves a `use`/inline path to scopes, following `crate::`, `self::`
-/// and `super::` paths relative to `current_module`, inside the package at
-/// `crate_root` ([`FileContext::crate_root`]).
+/// Resolves a `use`/inline path to scopes: the one entry for it. What the first
+/// segment of the path names is not decided here: it is the [`Head`] the path
+/// carries ([`TargetPath::head`]).
 ///
-/// `self::` and `super::` are rewritten to the equivalent `crate::` path
-/// (see [`rewrite_relative_path`]) and resolved exactly as a `crate::` path
-/// would be (see [`resolve_target_scopes`]); a `super::` that climbs above
-/// the crate root, or a `self::` / `super::` path with no `current_module`
-/// (the file itself has none, see [`FileContext::crate_module`]), resolves to
-/// no scope. Bare paths (no recognized prefix) are left unresolved: following
-/// them would require resolving `pub use` re-export chains, which is out of
-/// scope (see [`ScopeDepRule`] limitations).
+/// - `Anchored`: a path of the package `origin` is in. `crate::`, `self::` and
+///   `super::` paths are followed relative to `current_module`, inside the
+///   package at `origin.crate_root()` ([`FileContext::crate_root`]).
+///   `self::` and `super::` are rewritten to the equivalent `crate::` path
+///   (see [`rewrite_relative_path`]) and resolved exactly as a `crate::` path
+///   would be (see [`resolve_target_scopes`]); a `super::` that climbs above
+///   the crate root, or a `self::` / `super::` path with no `current_module`
+///   (the file itself has none, see [`FileContext::crate_module`]), resolves
+///   to no scope.
+/// - `Extern`: the name of a package that the target of the file depends on
+///   (`origin.extern_crate(..)`) is followed as a `crate::` path of that
+///   package. Any other name (`std`, a version dependency, a package outside
+///   the root) reaches no scope.
+/// - `Bound`: a name of the file itself, which is never followed: following it
+///   would require resolving `pub use` re-export chains, which is out of scope
+///   (see [`ScopeDepRule`] limitations).
+/// - `Unseen`: a name that something the walk cannot see might answer. It
+///   reaches no scope; when it is the name of a package it would otherwise
+///   have followed, that is logged at debug level.
 ///
 /// `current_module` is read only when `path` is relative
 /// (`is_relative_path(path)`); callers pass the module the walk is in
 /// ([`WalkCtx::module`]), which the walk keeps up to date at no extra cost.
-pub(super) fn resolve_relative_target_scopes<'a>(
+pub(super) fn resolve_relative_target_scopes<'a, 'p>(
+    config: &'a DeclarativeConfig,
+    origin: impl Into<PathOrigin<'p>>,
+    current_module: Option<&[String]>,
+    path: impl Into<TargetPath>,
+) -> Vec<&'a crate::declarative::model::ScopeName> {
+    let origin = origin.into();
+    let path = path.into();
+    match path.head() {
+        Head::Anchored => anchored_scopes(config, origin.crate_root(), current_module, path.path()),
+        Head::Extern => extern_scopes(config, origin, path.path()),
+        Head::Bound => vec![],
+        Head::Unseen(by) => {
+            log_unseen(origin, path.path(), by);
+            vec![]
+        }
+    }
+}
+
+/// The scopes of a `crate::`, `self::` or `super::` path.
+fn anchored_scopes<'a>(
     config: &'a DeclarativeConfig,
     crate_root: &std::path::Path,
     current_module: Option<&[String]>,
@@ -300,6 +348,53 @@ pub(super) fn resolve_relative_target_scopes<'a>(
         };
     }
     vec![]
+}
+
+/// The scopes of a path that starts with the name of an extern crate: when the
+/// name is that of a package the target depends on, the rest of the path is a
+/// `crate::` path of that package.
+fn extern_scopes<'a>(
+    config: &'a DeclarativeConfig,
+    origin: PathOrigin<'_>,
+    path: &str,
+) -> Vec<&'a crate::declarative::model::ScopeName> {
+    let Some((name, rest)) = path.split_once("::") else {
+        return vec![];
+    };
+    match origin.extern_crate(name) {
+        ExternLookup::Crate(package) => {
+            resolve_target_scopes(config, package.dir(), &format!("crate::{rest}"))
+        }
+        ExternLookup::NotADependency | ExternLookup::EditionNotFollowed => vec![],
+    }
+}
+
+/// Says, at debug level, that a path was not followed although it starts with
+/// the name of a package: something that `by` names could bind it.
+fn log_unseen(origin: PathOrigin<'_>, path: &str, by: HiddenBy) {
+    let Some((name, _)) = path.split_once("::") else {
+        return;
+    };
+    if matches!(origin.extern_crate(name), ExternLookup::Crate(_)) {
+        tracing::debug!(
+            reference = path,
+            "not followed: `{name}` is the name of a package, but {by} could bind it"
+        );
+    }
+}
+
+/// What the first segment of the path of a `use` line names, decided in the
+/// frame the `use` item is in (the one the walk calls its callback in).
+///
+/// `ScopeDepVisitor` and the scope graph collector both read the line through
+/// it.
+pub(super) fn use_target(
+    node: &syn::ItemUse,
+    use_item: &ResolvedUse,
+    at: &WalkCtx<'_>,
+) -> TargetPath {
+    at.bindings()
+        .use_line(node.leading_colon.is_some(), &use_item.path)
 }
 
 /// How an inline path reached the scopes of an [`InlineTarget`].
@@ -367,56 +462,53 @@ impl<'a> InlineTarget<'a> {
 
 /// Resolves what an inline path refers to, in terms of scopes.
 ///
-/// The path as written is tried first, exactly as before names bound by `use`
-/// were followed. When it reaches no scope and its first segment is bound by
-/// an import at the position of `at`, the path through that binding is tried
-/// (`self::` / `super::` in it are rewritten against `at.module()`: a binding
-/// that a parent module made is already lifted to the module of `at`).
-/// `None` when the path is not a qualified path,
-/// reaches no scope, or starts with an item of the file itself or a name
-/// nothing binds.
+/// `UseBindings::resolve` says what the path stands for, and with it what its
+/// first segment names: a path that means what is written is resolved as it
+/// is, and one whose first segment an import at the position of `at` binds is
+/// resolved through that binding (`self::` / `super::` in it are rewritten
+/// against `at.module()`: a binding that a parent module made is already lifted
+/// to the module of `at`). `None` when the path is not a qualified path, reaches
+/// no scope, or starts with an item of the file itself.
 pub(super) fn resolve_inline_target<'a>(
     config: &'a DeclarativeConfig,
-    crate_root: &std::path::Path,
+    origin: PathOrigin<'_>,
     node: &syn::Path,
     at: &WalkCtx<'_>,
 ) -> Option<InlineTarget<'a>> {
     let written = inline_path_to_string(node)?;
 
-    let scopes = resolve_relative_target_scopes(config, crate_root, at.module(), &written);
-    if !scopes.is_empty() {
-        return Some(InlineTarget {
-            scopes,
-            via: InlineVia::Written,
-            written,
-        });
-    }
-
     match at.bindings().resolve(node) {
+        Resolution::Written(path) => {
+            let scopes = resolve_relative_target_scopes(config, origin, at.module(), path);
+            if scopes.is_empty() {
+                return None;
+            }
+            Some(InlineTarget {
+                scopes,
+                via: InlineVia::Written,
+                written,
+            })
+        }
         Resolution::Imported { decided, full } => {
-            let scopes = resolve_relative_target_scopes(config, crate_root, at.module(), &full);
+            let scopes = resolve_relative_target_scopes(config, origin, at.module(), full.clone());
             if scopes.is_empty() {
                 return None;
             }
             let import_reached: Vec<&ScopeName> = decided
                 .iter()
                 .flat_map(|line| {
-                    resolve_relative_target_scopes(
-                        config,
-                        crate_root,
-                        at.module(),
-                        &line.as_seen_here(),
-                    )
+                    resolve_relative_target_scopes(config, origin, at.module(), line.target_here())
                 })
                 .collect();
             // Carry the path that was actually matched: a `self::` / `super::`
             // target says nothing to the reader of a report until it is
             // anchored at the crate root.
             let full = match at.module() {
-                Some(module) if is_relative_path(&full) => {
-                    rewrite_relative_path(&full, module).unwrap_or(full)
+                Some(module) if is_relative_path(full.path()) => {
+                    rewrite_relative_path(full.path(), module)
+                        .unwrap_or_else(|| full.path().to_string())
                 }
-                _ => full,
+                _ => full.path().to_string(),
             };
             Some(InlineTarget {
                 scopes,
@@ -427,18 +519,19 @@ pub(super) fn resolve_inline_target<'a>(
                 written,
             })
         }
-        Resolution::Local | Resolution::Unbound => None,
+        Resolution::Local => None,
     }
 }
 
 /// How an inline path is shown in a report: as written, plus the path through
-/// the import when that is what reached the scope.
+/// the import when that is what reached the scope (and differs from what is
+/// written, as it does not for `use app_infra;` and `app_infra::db::connect()`).
 fn shown(target: &InlineTarget<'_>) -> String {
     match target.via() {
-        InlineVia::Written => format!("`{}`", target.written()),
-        InlineVia::Import { full, .. } => {
+        InlineVia::Import { full, .. } if full != target.written() => {
             format!("`{}` (resolves to `{full}`)", target.written())
         }
+        InlineVia::Written | InlineVia::Import { .. } => format!("`{}`", target.written()),
     }
 }
 
@@ -460,9 +553,9 @@ impl PathSink for ScopeDepVisitor<'_> {
         for use_item in &resolved {
             let target_scopes = resolve_relative_target_scopes(
                 self.config,
-                self.ctx.crate_root(),
+                self.origin,
                 at.module(),
-                &use_item.path,
+                use_target(node, use_item, at),
             );
 
             for (index, dep) in self.applicable.iter().enumerate() {
@@ -515,8 +608,7 @@ impl PathSink for ScopeDepVisitor<'_> {
     fn path(&mut self, node: &syn::Path, at: &WalkCtx<'_>) {
         // `use` statements contain `UseTree` nodes, not `syn::Path`,
         // so this never double-reports an import already flagged above.
-        let Some(target) = resolve_inline_target(self.config, self.ctx.crate_root(), node, at)
-        else {
+        let Some(target) = resolve_inline_target(self.config, self.origin, node, at) else {
             return;
         };
 
@@ -571,9 +663,13 @@ impl PathSink for ScopeDepVisitor<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{make_ctx, parse_file};
+    use super::super::test_support::{
+        app_packages, link_packages, make_ctx, make_ctx_in, package_manifest, parse_file,
+        INFRA_DEPENDENCY, VIRTUAL_ROOT,
+    };
     use super::*;
     use crate::declarative::model::*;
+    use crate::packages::Packages;
     use crate::types::Severity;
     use std::path::Path;
 
@@ -1756,6 +1852,411 @@ mod tests {
         assert_eq!(violations.len(), 1, "{violations:#?}");
         assert_eq!(violations[0].location.line, 4);
         assert!(violations[0].message.contains(RESOLVED_CONNECT));
+    }
+
+    // ── references to other packages of the project ──
+
+    const DOMAIN_FILE: &str = "crates/app-domain/src/service.rs";
+
+    /// All of `app-infra`'s `src/`.
+    const WHOLE_INFRA: &[&str] = &["crates/app-infra/src/**"];
+
+    /// `domain` (everything of `app-domain`) with the rules `deps`, and `infra`
+    /// made of `infra_globs`.
+    fn cross_config_with(infra_globs: &[&str], deps: Vec<ScopeDep>) -> Arc<DeclarativeConfig> {
+        let scopes = vec![
+            scope("domain", &["crates/app-domain/**"]),
+            scope("infra", infra_globs),
+        ];
+        Arc::new(DeclarativeConfig::new(scopes, vec![], vec![], deps).unwrap())
+    }
+
+    /// `domain` must not depend on `infra`.
+    fn cross_config(infra_globs: &[&str]) -> Arc<DeclarativeConfig> {
+        cross_config_with(infra_globs, vec![deny("no-domain-to-infra", &["infra"])])
+    }
+
+    fn check_cross(
+        packages: &Packages,
+        config: Arc<DeclarativeConfig>,
+        path: &str,
+        code: &str,
+    ) -> Vec<Violation> {
+        let rule = ScopeDepRule::new(config);
+        let ctx = make_ctx_in(packages, path, code);
+        rule.check(&ctx, &parse_file(code))
+    }
+
+    /// `code` in a file of `app-domain`, which depends on `app-infra` by name.
+    fn check_dependent(code: &str) -> Vec<Violation> {
+        check_cross(
+            &app_packages(INFRA_DEPENDENCY),
+            cross_config(WHOLE_INFRA),
+            DOMAIN_FILE,
+            code,
+        )
+    }
+
+    #[test]
+    fn use_of_another_package_reaches_its_scope() {
+        let violations = check_dependent("use app_infra::db::Pool;");
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].code, SCOPE_DEP_CODE);
+        assert!(violations[0].message.contains("`app_infra::db::Pool`"));
+        assert_eq!(violations[0].location.line, 1);
+    }
+
+    #[test]
+    fn inline_path_of_another_package_reaches_its_scope() {
+        let code = "fn f() { app_infra::db::connect(); }";
+        let violations = check_dependent(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0].message.contains("`app_infra::db::connect`"));
+        assert!(!violations[0].message.contains("resolves to"));
+
+        let config = cross_config_with(
+            WHOLE_INFRA,
+            vec![deny("no-domain-to-infra", &["infra"]).with_check_inline(false)],
+        );
+        let unchecked = check_cross(&app_packages(INFRA_DEPENDENCY), config, DOMAIN_FILE, code);
+        assert!(unchecked.is_empty(), "{unchecked:#?}");
+    }
+
+    /// The path through a name bound to the package is reported where it is
+    /// written; the `use` line, which is only the package, reaches nothing.
+    #[test]
+    fn name_bound_to_another_package_is_followed_for_the_path_through_it() {
+        let violations =
+            check_dependent("use app_infra as infra;\nfn f() { infra::db::connect(); }");
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 2);
+        assert!(violations[0]
+            .message
+            .contains("`infra::db::connect` (resolves to `app_infra::db::connect`)"));
+    }
+
+    /// The `use` line decided the dependency: it is the one report, and an
+    /// allow on it covers the places the name is used.
+    #[test]
+    fn use_line_of_another_package_decides_for_the_name_it_binds() {
+        let code = "use app_infra::db;\nfn f() { db::connect(); }";
+        let violations = check_dependent(code);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 1);
+
+        let allowed =
+            format!("#[arch_lint::allow(no_domain_to_infra, reason = \"wiring\")]\n{code}");
+        assert!(check_dependent(&allowed).is_empty());
+    }
+
+    /// A `mod` of the file is that name, not a package.
+    #[test]
+    fn mod_of_the_file_is_not_the_package_of_that_name() {
+        let code = "mod app_infra { pub mod db { pub fn connect() {} } }\nfn f() { app_infra::db::connect(); }";
+        assert!(check_dependent(code).is_empty());
+    }
+
+    /// A leading `::` always names a crate, even when the file has a `mod`
+    /// of that name.
+    #[test]
+    fn leading_colon_path_is_the_package() {
+        let violations = check_dependent("fn f() { ::app_infra::db::connect(); }");
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+
+        let with_mod = "mod app_infra {}\nfn f() { ::app_infra::db::connect(); }";
+        assert_eq!(check_dependent(with_mod).len(), 1);
+    }
+
+    #[test]
+    fn extern_crate_binds_the_package() {
+        let code = "extern crate app_infra as infra;\nfn f() { infra::db::connect(); }";
+        let violations = check_dependent(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0]
+            .message
+            .contains("`infra::db::connect` (resolves to `app_infra::db::connect`)"));
+    }
+
+    /// A name that is not a dependency of the package reaches nothing.
+    #[test]
+    fn a_name_that_is_no_dependency_reaches_nothing() {
+        let code = "use serde::Serialize;\nfn f() { serde::to_string(); other::x(); }";
+        assert!(check_dependent(code).is_empty());
+    }
+
+    /// A package of edition 2015 does not read a use path as a crate.
+    #[test]
+    fn edition_2015_follows_nothing() {
+        let domain = format!("[package]\nname = \"app-domain\"\n{INFRA_DEPENDENCY}");
+        let infra = package_manifest("app-infra", "");
+        let packages = link_packages(&[
+            ("", VIRTUAL_ROOT),
+            ("crates/app-domain", domain.as_str()),
+            ("crates/app-infra", infra.as_str()),
+        ]);
+
+        let code = "use app_infra::db::Pool;\nfn f() { app_infra::db::connect(); }";
+        let violations = check_cross(&packages, cross_config(WHOLE_INFRA), DOMAIN_FILE, code);
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    #[test]
+    fn use_line_that_is_only_the_package_reaches_no_scope() {
+        assert!(check_dependent("use app_infra as infra;").is_empty());
+        assert!(check_dependent("use app_infra;").is_empty());
+    }
+
+    /// A build dependency is not seen from `src/`, and a name the build script
+    /// declares itself is that name.
+    #[test]
+    fn build_dependency_is_not_seen_from_src() {
+        let packages =
+            app_packages("\n[build-dependencies]\napp-infra = { path = \"../app-infra\" }\n");
+        let code = "use app_infra::db::Pool;";
+
+        let from_src = check_cross(&packages, cross_config(WHOLE_INFRA), DOMAIN_FILE, code);
+        assert!(from_src.is_empty(), "{from_src:#?}");
+
+        let from_build = check_cross(
+            &packages,
+            cross_config(WHOLE_INFRA),
+            "crates/app-domain/build.rs",
+            code,
+        );
+        assert_eq!(from_build.len(), 1, "{from_build:#?}");
+
+        // A build script that declares a `mod` of the name of its build
+        // dependency: the name is the `mod`, not the dependency.
+        let with_mod = "mod app_infra;\nuse app_infra::db::Pool;";
+        let from_mod = check_cross(
+            &packages,
+            cross_config(WHOLE_INFRA),
+            "crates/app-domain/build.rs",
+            with_mod,
+        );
+        assert!(from_mod.is_empty(), "{from_mod:#?}");
+    }
+
+    /// A `mod` under a `cfg` is a name of the file whatever the `cfg` is,
+    /// even when a dependency of another platform has that name.
+    #[test]
+    fn cfg_mod_hides_a_dependency_of_another_platform() {
+        let packages = app_packages(
+            "\n[target.'cfg(windows)'.dependencies]\napp-infra = { path = \"../app-infra\" }\n",
+        );
+        let code = "#[cfg(unix)]\nmod app_infra;\nfn f() { app_infra::db::connect(); }";
+
+        let violations = check_cross(&packages, cross_config(WHOLE_INFRA), DOMAIN_FILE, code);
+        assert!(violations.is_empty(), "{violations:#?}");
+
+        // Without the `mod`, the same dependency is followed.
+        let without = "fn f() { app_infra::db::connect(); }";
+        let violations = check_cross(&packages, cross_config(WHOLE_INFRA), DOMAIN_FILE, without);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+    }
+
+    /// The `mod` of the parent seen through `use super::*;` is that name
+    /// of the package itself, which stays inside the scope of the file.
+    #[test]
+    fn name_a_child_takes_from_its_parent_is_a_path_of_the_package_itself() {
+        let code = "mod app_infra;\nmod tests {\n    use super::*;\n    fn t() { app_infra::db::connect(); }\n}";
+        assert!(check_dependent(code).is_empty());
+    }
+
+    #[test]
+    fn glob_of_the_crates_own_modules_hides_the_name() {
+        let code = "use crate::helpers::*;\nfn f() { app_infra::db::connect(); }";
+        assert!(check_dependent(code).is_empty());
+    }
+
+    #[test]
+    fn group_self_and_a_second_use_each_reach_their_scope() {
+        let config = cross_config(&[
+            "crates/app-infra/src/db/**",
+            "crates/app-infra/src/cache/**",
+        ]);
+        let code = "use app_infra::{self, db};\nuse app_infra::cache;";
+        let violations = check_cross(&app_packages(INFRA_DEPENDENCY), config, DOMAIN_FILE, code);
+
+        assert_eq!(violations.len(), 2, "{violations:#?}");
+        let lines: Vec<usize> = violations.iter().map(|v| v.location.line).collect();
+        assert_eq!(lines, [1, 2]);
+    }
+
+    /// A dev dependency is seen from `tests/` and not from `src/`.
+    #[test]
+    fn dev_dependency_is_seen_from_tests_only() {
+        let packages =
+            app_packages("\n[dev-dependencies]\napp-infra = { path = \"../app-infra\" }\n");
+        let code = "use app_infra::db::Pool;";
+
+        let from_src = check_cross(&packages, cross_config(WHOLE_INFRA), DOMAIN_FILE, code);
+        assert!(from_src.is_empty(), "{from_src:#?}");
+
+        let from_tests = check_cross(
+            &packages,
+            cross_config(WHOLE_INFRA),
+            "crates/app-domain/tests/it.rs",
+            code,
+        );
+        assert_eq!(from_tests.len(), 1, "{from_tests:#?}");
+    }
+
+    /// The macros of a function body hide nothing.
+    #[test]
+    fn statement_macros_do_not_hide_the_package() {
+        let code = "fn f() {\n    println!(\"x\");\n    assert!(true);\n    tracing::info!(\"y\");\n    app_infra::db::connect();\n}";
+        let violations = check_dependent(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 5);
+    }
+
+    /// Without packages there are no dependencies to follow.
+    #[test]
+    fn without_packages_a_name_reaches_nothing() {
+        let code = "use app_infra::db::Pool;\nfn f() { app_infra::db::connect(); }";
+        let rule = ScopeDepRule::new(cross_config(WHOLE_INFRA));
+        let ctx = make_ctx(DOMAIN_FILE, code);
+
+        assert!(rule.check(&ctx, &parse_file(code)).is_empty());
+    }
+
+    /// The `use` lines of a module with a glob of the crate's own modules are
+    /// followed: rustc stops a `use` line whose first segment a glob and a
+    /// dependency both name, so in a file that compiles it is the dependency.
+    #[test]
+    fn glob_of_the_crates_own_modules_does_not_hide_the_use_line() {
+        let code = "use crate::prelude::*;\nuse app_infra::db::Pool;";
+        let violations = check_dependent(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 2);
+    }
+
+    /// A name bound to the package by a `use` line carries the head the line
+    /// had, so the path through `infra` is followed in such a module; the
+    /// package written out in code is not, as a glob could bring that name.
+    #[test]
+    fn glob_of_the_crates_own_modules_does_not_hide_a_name_bound_to_the_package() {
+        let code = "use crate::prelude::*;\nuse app_infra as infra;\nfn f() { infra::x(); app_infra::x(); }";
+        let violations = check_dependent(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 3);
+        assert!(violations[0]
+            .message
+            .contains("`infra::x` (resolves to `app_infra::x`)"));
+    }
+
+    /// The self type of an `impl` is a path as written, and `Self` after it
+    /// adds none.
+    #[test]
+    fn self_type_that_is_a_package_path_is_reported_once() {
+        let code = "impl Tr for app_infra::Pool {\n    fn f() { Self::new(); }\n}";
+        let violations = check_dependent(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 1);
+    }
+
+    /// An `include!` hides every name of its module, the `use` lines included.
+    #[test]
+    fn include_hides_every_name_of_its_module() {
+        let code = "include!(\"gen.rs\");\nuse app_infra::db::Pool;\nfn f() { app_infra::x(); }";
+        assert!(check_dependent(code).is_empty());
+    }
+
+    /// A glob of an external crate hides nothing.
+    #[test]
+    fn glob_of_an_external_crate_hides_nothing() {
+        let code = "use std::io::prelude::*;\nuse app_infra::db::Pool;\nfn f() { app_infra::db::connect(); }";
+        let violations = check_dependent(code);
+
+        let lines: Vec<usize> = violations.iter().map(|v| v.location.line).collect();
+        assert_eq!(lines, [2, 3], "{violations:#?}");
+    }
+
+    #[test]
+    fn glob_of_a_module_of_the_file_hides_the_name() {
+        let code = "mod helpers;\nuse helpers::*;\nfn f() { app_infra::db::connect(); }";
+        assert!(check_dependent(code).is_empty());
+    }
+
+    /// The variants of an enum of the same module bring no module, but a glob
+    /// of an imported name might.
+    #[test]
+    fn glob_of_the_variants_of_an_enum_of_the_file_hides_nothing() {
+        let call = "fn f() { app_infra::db::connect(); }";
+
+        let own_enum = format!("enum Kind {{ A, B }}\nuse Kind::*;\n{call}");
+        assert_eq!(check_dependent(&own_enum).len(), 1);
+
+        let imported = format!("use crate::model::Kind;\nuse Kind::*;\n{call}");
+        assert!(check_dependent(&imported).is_empty());
+    }
+
+    #[test]
+    fn tests_module_with_a_super_glob_and_an_external_glob_follows_the_package() {
+        let code = "mod tests {\n    use super::*;\n    use proptest::prelude::*;\n    fn t() { app_infra::x(); }\n}";
+        let violations = check_dependent(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 4);
+    }
+
+    /// An item macro hides the names it names, and only those.
+    #[test]
+    fn item_macro_hides_the_name_it_defines_and_not_the_package() {
+        let domain = package_manifest(
+            "app-domain",
+            "\n[dependencies]\napp-infra = { path = \"../app-infra\" }\nsys = { path = \"../sys\" }\n",
+        );
+        let infra = package_manifest("app-infra", "");
+        let sys = package_manifest("sys", "");
+        let packages = link_packages(&[
+            ("", VIRTUAL_ROOT),
+            ("crates/app-domain", domain.as_str()),
+            ("crates/app-infra", infra.as_str()),
+            ("crates/sys", sys.as_str()),
+        ]);
+        let config = cross_config(&["crates/app-infra/src/**", "crates/sys/src/**"]);
+        let code = "cfg_if! { if #[cfg(unix)] { mod sys; } }\nfn f() {\n    app_infra::x();\n    sys::x();\n}";
+
+        let violations = check_cross(&packages, config, DOMAIN_FILE, code);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 3);
+        assert!(violations[0].message.contains("`app_infra::x`"));
+    }
+
+    /// A name that is only the start of a path in a macro is not hidden, so
+    /// the `use` line and the inline path are both followed.
+    #[test]
+    fn item_macro_that_only_starts_a_path_with_the_package_hides_nothing() {
+        let code = "lazy_static! { static ref POOL: app_infra::Pool = app_infra::Pool::new(); }\nuse app_infra::db::Pool;\nfn f() { app_infra::x(); }";
+        let violations = check_dependent(code);
+
+        let lines: Vec<usize> = violations.iter().map(|v| v.location.line).collect();
+        assert_eq!(lines, [2, 3], "{violations:#?}");
+    }
+
+    /// A glob inside an item macro counts as a glob of the crate's own
+    /// modules.
+    #[test]
+    fn item_macro_with_a_glob_inside_hides_the_package() {
+        let code = "cfg_if! { if #[cfg(unix)] { mod imp; pub use self::imp::*; } }\nfn f() { app_infra::x(); }";
+        assert!(check_dependent(code).is_empty());
+    }
+
+    /// The name a macro defines makes a glob of it count.
+    #[test]
+    fn glob_of_a_name_an_item_macro_defines_hides_the_package() {
+        let code = "cfg_if! { if #[cfg(unix)] { mod helpers; } }\nuse helpers::*;\nfn f() { app_infra::x(); }";
+        assert!(check_dependent(code).is_empty());
     }
 
     /// `src/lib.rs` is in `root`, which must not depend on `infra-db`.

@@ -483,10 +483,10 @@ mod tests {
         match resolution {
             Resolution::Imported { decided, full } => {
                 let lines: Vec<&str> = decided.iter().map(CheckedPath::as_written).collect();
-                format!("{full} [{}]", lines.join(", "))
+                format!("{} [{}]", full.path(), lines.join(", "))
             }
             Resolution::Local => "local".to_string(),
-            Resolution::Unbound => "unbound".to_string(),
+            Resolution::Written(_) => "unbound".to_string(),
         }
     }
 
@@ -546,10 +546,10 @@ mod tests {
                 &config,
                 std::path::Path::new(""),
                 at.as_deref(),
-                full,
+                full.clone(),
             );
             let names: Vec<&str> = scopes.iter().map(|s| s.as_str()).collect();
-            assert_eq!(names, ["helper"], "{at:?} {full}");
+            assert_eq!(names, ["helper"], "{at:?} {}", full.path());
         }
     }
 }

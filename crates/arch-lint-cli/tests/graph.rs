@@ -92,6 +92,48 @@ fn dot_format_contains_quoted_edge_and_red_color() {
     assert!(stdout.contains("color=\"red\""), "{stdout}");
 }
 
+/// Two scopes that are two member crates of a workspace, and a `domain` file
+/// that refers to the other crate by its name.
+const CROSS_CRATE_CONFIG: &str = r#"
+[[scopes]]
+name = "domain"
+paths = ["crates/app-domain/src/**"]
+
+[[scopes]]
+name = "infra"
+paths = ["crates/app-infra/src/**"]
+"#;
+
+const CROSS_CRATE_FILES: &[(&str, &str)] = &[
+    ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+    (
+        "crates/app-domain/Cargo.toml",
+        "[package]\nname = \"app-domain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\napp-infra = { path = \"../app-infra\" }\n",
+    ),
+    (
+        "crates/app-domain/src/service.rs",
+        "use app_infra::db::Connection;\n\npub fn run() {}\n",
+    ),
+    (
+        "crates/app-infra/Cargo.toml",
+        "[package]\nname = \"app-infra\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    ),
+    ("crates/app-infra/src/db.rs", "pub struct Connection;\n"),
+];
+
+/// A reference to another member crate by its name is an edge of the graph, as
+/// a `crate::` path to a scope of the same crate is.
+#[test]
+fn mermaid_follows_a_reference_to_another_member_crate() {
+    let dir = project(CROSS_CRATE_CONFIG, CROSS_CRATE_FILES);
+
+    let out = arch_lint(Some(dir.path()), &["graph", "--format", "mermaid"]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("s_domain -->|1| s_infra"), "{stdout}");
+}
+
 /// Acceptance 4: a project without `[[scopes]]` prints an empty graph and a
 /// hint on stderr, exit 0.
 #[test]

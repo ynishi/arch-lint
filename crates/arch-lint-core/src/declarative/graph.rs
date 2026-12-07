@@ -17,7 +17,9 @@
 //! Resolution follows the per-file scope rules (`[[deny-scope-dep]]`,
 //! `[[layering]]`): `crate::`, `self::` and `super::` paths are resolved
 //! (the latter two relative to the file's module, inline `mod` blocks
-//! included); bare paths and `pub use` re-exports are not. A file that
+//! included), and so is a path that starts with the name another package
+//! under the analyzer root has for the referencing package
+//! (`use app_infra::db::Pool;`); bare paths and `pub use` re-exports are not. A file that
 //! belongs to no scope contributes nothing, and a reference that stays
 //! inside one scope is not an edge. Every declared scope is a node even when
 //! nothing points at or from it.
@@ -186,8 +188,10 @@ impl EdgeSite {
 /// Limitation (v1): `crate::`, `self::` and `super::` paths are resolved to
 /// a scope, against the package the referencing file belongs to (the nearest
 /// `Cargo.toml` with a `[package]` table; see
-/// [`FileContext::crate_root`](crate::FileContext::crate_root)); bare paths,
-/// cross-crate paths and `pub use` re-export chains are not followed.
+/// [`FileContext::crate_root`](crate::FileContext::crate_root)), and so is a
+/// path that starts with the name of another package under the analyzer root
+/// that the referencing package depends on; bare paths, packages outside the
+/// root and `pub use` re-export chains are not followed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeGraph {
     nodes: BTreeSet<ScopeName>,
