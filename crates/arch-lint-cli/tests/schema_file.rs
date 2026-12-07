@@ -12,18 +12,10 @@
 //! needed. `make schema` / `make schema-check` stay in the Makefile for
 //! local regeneration and a quick manual check.
 
-use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// Repository root, derived from this crate's manifest directory — the same
-/// pattern `tests/cargo_subcommand.rs` uses.
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .canonicalize()
-        .expect("repository root resolves")
-}
+mod common;
+use common::repo_root;
 
 fn arch_lint_schema() -> Output {
     Command::new(env!("CARGO_BIN_EXE_arch-lint"))
