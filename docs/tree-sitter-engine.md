@@ -15,7 +15,7 @@ layer rules defined in TOML.
 |---|---|---|
 | Scope | Rust only | Any language with Tree-sitter grammar |
 | Parser | `syn` (Rust AST) | Tree-sitter (incremental, language-agnostic) |
-| Rules | Per-file AST lint rules (AL001-AL013) + declarative rules (ALD001-ALD003) | Layer dependency + pattern + naming constraints (LAYER001, PATTERN001, NAMING001) |
+| Rules | Per-file AST lint rules and declarative rules (see [rules.md](rules.md)) | Layer dependency + pattern + naming constraints (LAYER001, PATTERN001, NAMING001) |
 | Config | `[rules.*]` sections | `[[layers]]` + `[dependencies]` + `[[constraints]]` |
 | Activation | Default (no `[[layers]]` in config) | Auto when `[[layers]]` present, or `--engine ts` |
 
@@ -407,15 +407,12 @@ src/.../BadDomain.kt:4:1: error [LAYER001] domain -> infrastructure dependency n
 
 ## CI Integration
 
-```yaml
-# GitHub Actions
-- run: cargo arch-lint check --format json > lint-results.json
-- run: |
-    if [ $(jq '.violations | length' lint-results.json) -gt 0 ]; then
-      cargo arch-lint check
-      exit 1
-    fi
-```
+The tree-sitter engine runs through the same `arch-lint check` as the syn
+engine, so CI is set up the same way: the GitHub Action (SARIF upload
+included) in [cli.md, "GitHub Actions"](cli.md#github-actions), and the
+pre-commit hook in [cli.md, "Pre-commit Hook"](cli.md#pre-commit-hook) —
+add your language (for example `kotlin`) to the hook's `types_or`, as
+described there.
 
 ## Typical Layered Architecture
 

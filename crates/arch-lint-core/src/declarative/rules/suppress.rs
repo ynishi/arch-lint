@@ -3,8 +3,11 @@
 //! Declarative rules honor the same two directives as the built-in rules:
 //!
 //! - the block-level attribute `#[arch_lint::allow(<name>, reason = "...")]` on
-//!   an enclosing `mod` / `fn` / `impl` (or `trait`) block, and on the offending
-//!   item itself, tracked with [`ScopeTracker`];
+//!   an enclosing `mod` / `fn` / `impl` / `trait` item, and on the offending
+//!   item itself, tracked with [`ScopeTracker`]. Which items enclose is decided
+//!   by `ItemScope::of`, and [`Suppressions::enter`] is the one way a rule
+//!   enters them. A `mod foo;` covers only its own attributes, because the file
+//!   it names is checked on its own;
 //! - the inline comment `// arch-lint: allow(<name>) reason="..."` on the
 //!   violating line or the line above it, parsed by
 //!   [`check_allow_with_reason`].
@@ -24,12 +27,13 @@
 //! stay in scope for declarative rules, which express architecture constraints
 //! rather than code-quality preferences.
 
+use super::allow_scope::ItemScope;
 use crate::context::FileContext;
 use crate::types::{Location, Severity, Suggestion, Violation};
 use crate::utils::allowance::check_allow_with_reason;
 use crate::utils::scope::{ScopeState, ScopeTracker};
 
-/// Position in the scope stack, returned by the `enter_*` methods and passed
+/// Position in the scope stack, returned by [`Suppressions::enter`] and passed
 /// back to [`Suppressions::exit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScopeMark(usize);
@@ -96,23 +100,38 @@ impl Suppressions {
         }
     }
 
-    /// Enters a `mod` block.
-    pub(crate) fn enter_item_mod(&mut self, attrs: &[syn::Attribute]) -> ScopeMark {
-        self.enter(attrs, ScopeTracker::enter_item_mod)
+    /// Enters an item that opens an allow scope.
+    ///
+    /// The kind of the item decides how it enters each rule's [`ScopeTracker`]
+    /// (the tracker method per kind is named here and nowhere else), and which
+    /// items open a scope at all is decided by [`ItemScope::of`]; a rule calls
+    /// this for the items it is handed and never picks a tracker method itself.
+    pub(crate) fn enter(&mut self, item: &ItemScope<'_>) -> ScopeMark {
+        let attrs = item.attrs();
+        match item {
+            ItemScope::Mod(_) => self.enter_item_mod(attrs),
+            ItemScope::Fn(_) => self.enter_item_fn(attrs),
+            ItemScope::Impl(_) | ItemScope::Trait(_) => self.enter_block(attrs),
+        }
     }
 
-    /// Enters a `fn` body.
-    pub(crate) fn enter_item_fn(&mut self, attrs: &[syn::Attribute]) -> ScopeMark {
-        self.enter(attrs, ScopeTracker::enter_item_fn)
+    /// Enters a `mod`.
+    fn enter_item_mod(&mut self, attrs: &[syn::Attribute]) -> ScopeMark {
+        self.enter_with(attrs, ScopeTracker::enter_item_mod)
     }
 
-    /// Enters an `impl` or `trait` block: only `#[arch_lint::allow(...)]`
-    /// widens the scope, exactly as [`ScopeTracker::enter_item_impl`] does.
-    pub(crate) fn enter_block(&mut self, attrs: &[syn::Attribute]) -> ScopeMark {
-        self.enter(attrs, ScopeTracker::enter_item_impl)
+    /// Enters a `fn`.
+    fn enter_item_fn(&mut self, attrs: &[syn::Attribute]) -> ScopeMark {
+        self.enter_with(attrs, ScopeTracker::enter_item_fn)
     }
 
-    fn enter(
+    /// Enters an `impl` or `trait`: only `#[arch_lint::allow(...)]` widens the
+    /// scope, exactly as [`ScopeTracker::enter_item_impl`] does.
+    fn enter_block(&mut self, attrs: &[syn::Attribute]) -> ScopeMark {
+        self.enter_with(attrs, ScopeTracker::enter_item_impl)
+    }
+
+    fn enter_with(
         &mut self,
         attrs: &[syn::Attribute],
         enter: fn(&mut ScopeTracker, &[syn::Attribute]) -> ScopeState,
@@ -124,7 +143,7 @@ impl Suppressions {
         mark
     }
 
-    /// Restores the scope captured by one of the `enter_*` methods.
+    /// Restores the scope captured by [`Suppressions::enter`].
     pub(crate) fn exit(&mut self, mark: ScopeMark) {
         for (offset, rule) in self.rules.iter_mut().enumerate() {
             if let Some(state) = self.saved.get(mark.0 + offset) {
@@ -347,6 +366,30 @@ mod tests {
             vec![syn::parse_quote!(#[arch_lint::allow(no_sqlx_in_domain)])];
 
         let mark = sup.enter_item_mod(&attrs);
+        assert!(matches!(
+            sup.decide(0, &ctx, "ALD001", span, None),
+            Decision::Suppressed
+        ));
+        sup.exit(mark);
+        assert!(matches!(
+            sup.decide(0, &ctx, "ALD001", span, None),
+            Decision::Report
+        ));
+    }
+
+    #[test]
+    fn entering_a_trait_suppresses_and_exit_restores() {
+        let content = "use sqlx::Pool;";
+        let (_file, span) = span_at(content);
+        let ctx = make_ctx("src/domain/service.rs", content);
+        let mut sup = suppressions(Severity::Error);
+
+        let item: syn::ItemTrait = syn::parse_quote! {
+            #[arch_lint::allow(no_sqlx_in_domain, reason = "legacy")]
+            trait T {}
+        };
+
+        let mark = sup.enter(&ItemScope::Trait(&item));
         assert!(matches!(
             sup.decide(0, &ctx, "ALD001", span, None),
             Decision::Suppressed

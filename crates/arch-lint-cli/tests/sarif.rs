@@ -6,21 +6,14 @@
 //! needs network access).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 use serde_json::Value;
 use tempfile::TempDir;
 
-/// Repository root, derived from this crate's manifest directory — the same
-/// pattern `commands::schema`'s tests use.
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .canonicalize()
-        .expect("repository root resolves")
-}
+mod common;
+use common::repo_root;
 
 fn arch_lint(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_arch-lint"))

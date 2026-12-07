@@ -264,6 +264,17 @@ mod tests {
     }
 
     #[test]
+    fn suppress_attribute_on_enclosing_trait() {
+        let body = "trait T {\n    fn f() {\n        crate::handler::api::route();\n    }\n}";
+        let allowed = format!("#[arch_lint::allow(layering, reason = \"wiring\")]\n{body}");
+        assert!(check_infra(&allowed).is_empty(), "{allowed}");
+
+        let violations = check_infra(body);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].code, LAYERING_CODE);
+    }
+
+    #[test]
     fn suppress_comment_by_kind_user_and_code_names() {
         for name in ["layering", "clean-arch", "ALD004"] {
             let code = format!(

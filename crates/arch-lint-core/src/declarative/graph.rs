@@ -59,7 +59,9 @@ pub enum EdgeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DirectiveSource {
-    /// An enclosing `mod` (with a body) / `fn` / `impl` / `trait` attribute.
+    /// An enclosing `mod` / `fn` / `impl` / `trait` attribute. A `mod foo;`
+    /// declaration covers only the paths in its own attributes: the file it
+    /// names is checked on its own.
     Scope,
     /// The site's own item attribute (a `use` item; inline paths have no
     /// item of their own and so never produce this source).

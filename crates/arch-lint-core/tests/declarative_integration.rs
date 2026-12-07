@@ -28,6 +28,10 @@ fn suppression_fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/declarative_suppression")
 }
 
+fn trait_allow_fixture_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/declarative_trait_allow")
+}
+
 fn load_config_and_rules(toml_content: &str) -> (Config, Vec<arch_lint_core::RuleBox>) {
     let config = if toml_content.is_empty() {
         Config::default()
@@ -674,6 +678,51 @@ fn suppression_directives_silence_declarative_rules() {
         assert!(
             !result.violations.iter().any(|v| v.code == code),
             "{code} should be suppressed: {summary:#?}"
+        );
+    }
+}
+
+// ── Suppression: an allow on a trait (issue #32) ──
+
+#[test]
+fn trait_allow_silences_the_path_rules() {
+    let root = trait_allow_fixture_root();
+    let toml_content = std::fs::read_to_string(root.join("arch-lint.toml")).unwrap();
+    let (config, rules) = load_config_and_rules(&toml_content);
+
+    let mut builder = Analyzer::builder().root(&root).config(config);
+    for rule in rules {
+        builder = builder.rule_box(rule);
+    }
+    let result = builder.build().unwrap().analyze().unwrap();
+
+    let summary: Vec<String> = result
+        .violations
+        .iter()
+        .map(|v| {
+            format!(
+                "{} @ {}:{}",
+                v.code,
+                v.location.file.display(),
+                v.location.line
+            )
+        })
+        .collect();
+    let reported = |code: &str, file: &str| {
+        result
+            .violations
+            .iter()
+            .any(|v| v.code == code && v.location.file.to_string_lossy().contains(file))
+    };
+
+    for code in ["ALD001", "ALD002", "ALD003", "ALD004"] {
+        assert!(
+            !reported(code, "domain/allowed.rs"),
+            "{code} should be suppressed by the allow on the trait: {summary:#?}"
+        );
+        assert!(
+            reported(code, "domain/control.rs"),
+            "{code} should still fire without the allow: {summary:#?}"
         );
     }
 }

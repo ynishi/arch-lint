@@ -403,9 +403,11 @@ CI (`.github/workflows/ci.yml`) runs rustfmt, clippy (`-D warnings` on lib/bin
 targets), per-crate tests, an MSRV check, rustdoc, and cargo-deny.
 `.github/workflows/release.yml` is separate: on an `arch-lint-v*` tag push it
 builds prebuilt binaries for six targets and opens a draft GitHub Release; it
-never runs `cargo publish`. A manual `workflow_dispatch` run instead only
-builds and uploads the same archives as workflow artifacts, without creating
-or touching a release — a dry run of the build step alone (issue #14).
+never runs `cargo publish`. Its first job, `doc-pins`, is a gate: it runs
+`crates/arch-lint-cli/tests/doc_pins.rs`, and without a pass no draft release
+or asset is made. A manual `workflow_dispatch` run passes the same gate and
+then only builds and uploads the same archives as workflow artifacts, without
+creating or touching a release — a dry run of the build step (issue #14).
 `.github/workflows/self-check.yml` is a third: on every pull request and on
 push to `main` it runs this repository's own `action.yml`
 (`uses: ./`) against `examples/sample-project`, once with `--format sarif`

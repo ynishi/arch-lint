@@ -9,8 +9,10 @@
 //! implementations that analyze `syn` ASTs. One submodule per rule kind; this
 //! module holds the re-exports and the helpers shared by two or more of them.
 //! Analysis parts a rule is built on live beside them: `use_bindings` resolves
-//! the names a file's `use` declarations bring into scope, and `binding_walk`
-//! walks a file for the rules that read paths against those names.
+//! the names a file's `use` declarations bring into scope, `binding_walk`
+//! walks a file for the rules that read paths against those names, and
+//! `allow_scope` decides which items open an `#[arch_lint::allow(..)]` scope
+//! for all of them.
 
 use quote::ToTokens;
 use syn::spanned::Spanned;
@@ -21,6 +23,7 @@ use crate::types::{Location, Severity, Violation};
 
 mod acyclic;
 mod allow_dep;
+mod allow_scope;
 mod binding_walk;
 mod collect;
 mod deny_attr;
@@ -35,6 +38,8 @@ mod restrict_use;
 mod scope_dep;
 mod suppress;
 mod use_bindings;
+
+use allow_scope::ItemScope;
 
 pub(crate) use collect::ScopeEdgeCollector;
 pub(crate) use suppress::{missing_reason_violation, Decision, Suppressions};
@@ -241,11 +246,13 @@ fn is_public(vis: &syn::Visibility) -> bool {
 /// impl items; items of a trait definition inherit the trait's visibility, and
 /// items of a trait impl (and `impl` blocks themselves) count as public.
 ///
-/// `scopes` tracks suppression while descending: entering a `mod`, `impl` or
-/// `trait` body widens it when that item carries `#[arch_lint::allow(...)]`, so
-/// `f` sees the enclosing scope of the item it is called with. An item is
-/// emitted before its own body is entered, so an allow on `mod foo` suppresses
-/// both the `mod foo` item itself and everything inside it.
+/// `scopes` tracks suppression while descending: every item that
+/// [`ItemScope::of`] answers for widens it when it carries
+/// `#[arch_lint::allow(...)]`, so `f` sees the enclosing scope of the item it is
+/// called with. An item is emitted before its own scope is entered, so an allow
+/// on `mod foo` suppresses both the `mod foo` item itself and everything inside
+/// it. A `fn` and a `mod foo;` open a scope too, but nothing is emitted inside
+/// them, so it makes no difference to what `f` sees.
 pub(crate) fn walk_items<'ast>(
     items: &'ast [syn::Item],
     scopes: &mut Suppressions,
@@ -316,47 +323,73 @@ pub(crate) fn walk_items<'ast>(
                 is_public(&i.vis),
                 None,
             ),
-            syn::Item::Mod(i) => {
-                emit_named(
-                    f,
-                    scopes,
-                    ItemKind::Mod,
-                    &i.ident,
-                    &i.attrs,
-                    is_public(&i.vis),
-                    None,
-                );
-                if let Some((_, nested)) = &i.content {
-                    let mark = scopes.enter_item_mod(&i.attrs);
-                    walk_items(nested, scopes, f);
-                    scopes.exit(mark);
-                }
-            }
-            syn::Item::Trait(i) => walk_trait(i, scopes, f),
-            syn::Item::Impl(i) => walk_impl(i, scopes, f),
+            syn::Item::Mod(i) => emit_named(
+                f,
+                scopes,
+                ItemKind::Mod,
+                &i.ident,
+                &i.attrs,
+                is_public(&i.vis),
+                None,
+            ),
+            syn::Item::Trait(i) => emit_trait(i, scopes, f),
+            syn::Item::Impl(i) => emit_impl(i, scopes, f),
             _ => {}
+        }
+
+        if let Some(scope) = ItemScope::of(item) {
+            let mark = scopes.enter(&scope);
+            walk_scope_items(scope, scopes, f);
+            scopes.exit(mark);
         }
     }
 }
 
-/// Emits a trait and its associated items; items inherit the trait's visibility.
-fn walk_trait<'ast>(
-    item: &'ast syn::ItemTrait,
+/// Emits what lies inside an item that opens a scope, while the scope is
+/// entered.
+fn walk_scope_items<'ast>(
+    scope: ItemScope<'ast>,
     scopes: &mut Suppressions,
     f: &mut impl FnMut(&ItemView<'ast>, &Suppressions),
 ) {
-    let trait_is_pub = is_public(&item.vis);
+    match scope {
+        ItemScope::Mod(item) => {
+            if let Some((_, nested)) = &item.content {
+                walk_items(nested, scopes, f);
+            }
+        }
+        // The body of a `fn` is never entered, and `mod foo;` names a file that
+        // is checked on its own: nothing to emit inside either.
+        ItemScope::Fn(_) => {}
+        ItemScope::Impl(item) => walk_impl_items(item, scopes, f),
+        ItemScope::Trait(item) => walk_trait_items(item, scopes, f),
+    }
+}
+
+/// Emits a trait itself, before its scope is entered.
+fn emit_trait<'ast>(
+    item: &'ast syn::ItemTrait,
+    scopes: &Suppressions,
+    f: &mut impl FnMut(&ItemView<'ast>, &Suppressions),
+) {
     emit_named(
         f,
         scopes,
         ItemKind::Trait,
         &item.ident,
         &item.attrs,
-        trait_is_pub,
+        is_public(&item.vis),
         None,
     );
+}
 
-    let mark = scopes.enter_block(&item.attrs);
+/// Emits the associated items of a trait; they inherit the trait's visibility.
+fn walk_trait_items<'ast>(
+    item: &'ast syn::ItemTrait,
+    scopes: &Suppressions,
+    f: &mut impl FnMut(&ItemView<'ast>, &Suppressions),
+) {
+    let trait_is_pub = is_public(&item.vis);
     for trait_item in &item.items {
         match trait_item {
             syn::TraitItem::Fn(m) => emit_named(
@@ -393,13 +426,13 @@ fn walk_trait<'ast>(
             _ => {}
         }
     }
-    scopes.exit(mark);
 }
 
-/// Emits an `impl` block and its items; items of a trait impl count as public.
-fn walk_impl<'ast>(
+/// Emits an `impl` block itself, before its scope is entered; it counts as
+/// public.
+fn emit_impl<'ast>(
     item: &'ast syn::ItemImpl,
-    scopes: &mut Suppressions,
+    scopes: &Suppressions,
     f: &mut impl FnMut(&ItemView<'ast>, &Suppressions),
 ) {
     f(
@@ -414,9 +447,15 @@ fn walk_impl<'ast>(
         },
         scopes,
     );
+}
 
+/// Emits the items of an `impl` block; items of a trait impl count as public.
+fn walk_impl_items<'ast>(
+    item: &'ast syn::ItemImpl,
+    scopes: &Suppressions,
+    f: &mut impl FnMut(&ItemView<'ast>, &Suppressions),
+) {
     let is_trait_impl = item.trait_.is_some();
-    let mark = scopes.enter_block(&item.attrs);
     for impl_item in &item.items {
         match impl_item {
             syn::ImplItem::Fn(m) => emit_named(
@@ -449,7 +488,6 @@ fn walk_impl<'ast>(
             _ => {}
         }
     }
-    scopes.exit(mark);
 }
 
 fn emit_named<'ast>(

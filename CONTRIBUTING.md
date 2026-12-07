@@ -165,12 +165,18 @@ A pull request lands as a merge commit; every commit on the branch reaches
 
 ## Releasing
 
-Releases are manual: bump the workspace version, move `[Unreleased]` under the
-new heading in `CHANGELOG.md`, merge, then tag `arch-lint-v<version>` and push
-the tag. That push is what starts
-[`.github/workflows/release.yml`](.github/workflows/release.yml): it builds
-the prebuilt binaries for all six supported targets and opens a **draft**
-GitHub Release with them attached — it never touches crates.io. Only once
+Releases are manual: `make bump-version VERSION=<version>` (it also runs
+`make doc-pins`, which moves the docs' copy-paste release-tag pins to that
+version — the rule is in
+[`crates/arch-lint-cli/tests/doc_pins.rs`](crates/arch-lint-cli/tests/doc_pins.rs)),
+move `[Unreleased]` under the new heading in `CHANGELOG.md`, land that on
+`main`, then tag `arch-lint-v<version>` and push the tag right away — until
+then the docs pin a tag that does not exist yet. That push is what starts
+[`.github/workflows/release.yml`](.github/workflows/release.yml): it refuses to
+open the draft when the tag, `Cargo.toml` and the docs' pins disagree;
+otherwise it builds the prebuilt binaries for all six supported targets and
+opens a **draft** GitHub Release with them attached — it never touches
+crates.io. Only once
 that draft looks right does `make publish` run (crates in dependency order:
 macros, core, rules, ts, arch-lint, cli); undraft the release afterwards, once
 its assets (six archives, each with its own `.sha256` file — twelve assets)

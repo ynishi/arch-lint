@@ -7,20 +7,10 @@
 //! argument prepended, which is exactly what `cargo arch-lint <args>` does.
 //! `arch-lint` and `cargo-arch-lint` must otherwise behave identically.
 
-use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// Repository root, derived from this crate's manifest directory — the same
-/// pattern `tests/sarif.rs` uses, so both binaries resolve
-/// `examples/sample-project` the same way regardless of the test runner's
-/// working directory.
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .canonicalize()
-        .expect("repository root resolves")
-}
+mod common;
+use common::repo_root;
 
 fn arch_lint(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_arch-lint"))

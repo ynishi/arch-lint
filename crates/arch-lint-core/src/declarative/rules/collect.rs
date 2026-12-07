@@ -55,7 +55,8 @@
 
 use syn::spanned::Spanned;
 
-use super::binding_walk::{walk_file, ItemScope, PathSink, WalkCtx};
+use super::allow_scope::ItemScope;
+use super::binding_walk::{walk_file, PathSink, WalkCtx};
 use super::expand_use_tree;
 use super::scope_dep::{resolve_inline_target, resolve_relative_target_scopes};
 use crate::context::FileContext;
@@ -71,10 +72,11 @@ pub(crate) struct ScopeEdgeCollector<'a> {
     config: &'a DeclarativeConfig,
     file_scopes: Vec<&'a ScopeName>,
     graph: &'a mut ScopeGraph,
-    /// `#[arch_lint::allow(...)]` directives of every enclosing `mod` (with a
-    /// body) / `fn` / `impl` / `trait`, outermost first; one entry per
-    /// enclosing scope (possibly empty). Flattened onto a site's own
-    /// directives in [`ScopeEdgeCollector::site_directives`].
+    /// `#[arch_lint::allow(...)]` directives of every enclosing `mod` / `fn` /
+    /// `impl` / `trait` (the items [`ItemScope::of`] answers for, a `mod foo;`
+    /// included), outermost first; one entry per enclosing scope (possibly
+    /// empty). Flattened onto a site's own directives in
+    /// [`ScopeEdgeCollector::site_directives`].
     scope_directives: Vec<Vec<AllowDirective>>,
 }
 
@@ -218,30 +220,13 @@ fn comment_directives_at(content: &str, line: usize) -> Vec<AllowDirective> {
     directives_for_line(content, line)
 }
 
-/// The attributes of an item that opens an `allow` scope for the graph, or
-/// `None` when it opens none: every `mod` with a body, `fn`, `impl` and
-/// `trait`. A `mod foo;` has no body for a directive to cover.
-fn scope_attrs<'a>(item: &ItemScope<'a>) -> Option<&'a [syn::Attribute]> {
-    match *item {
-        ItemScope::Mod(node) if node.content.is_none() => None,
-        ItemScope::Mod(node) => Some(node.attrs.as_slice()),
-        ItemScope::Fn(node) => Some(node.attrs.as_slice()),
-        ItemScope::Impl(node) => Some(node.attrs.as_slice()),
-        ItemScope::Trait(node) => Some(node.attrs.as_slice()),
-    }
-}
-
 impl PathSink for ScopeEdgeCollector<'_> {
     fn enter_item(&mut self, item: &ItemScope<'_>) {
-        if let Some(attrs) = scope_attrs(item) {
-            self.push_scope(attrs);
-        }
+        self.push_scope(item.attrs());
     }
 
-    fn exit_item(&mut self, item: &ItemScope<'_>) {
-        if scope_attrs(item).is_some() {
-            self.pop_scope();
-        }
+    fn exit_item(&mut self, _item: &ItemScope<'_>) {
+        self.pop_scope();
     }
 
     fn use_item(&mut self, node: &syn::ItemUse, at: &WalkCtx<'_>) {
@@ -890,8 +875,7 @@ mod tests {
     }
 
     /// (n3) An allow on a `trait` is recorded on the sites inside it as a
-    /// `Scope` directive, as it always was (the per-file rules differ; see
-    /// issue #32).
+    /// `Scope` directive, as it always was.
     #[test]
     fn allow_on_a_trait_is_recorded_as_a_scope_directive() {
         let code = "#[arch_lint::allow(acyclic, reason = \"x\")]\ntrait T { fn f() { crate::infra::db::connect(); } }\n";
@@ -904,8 +888,8 @@ mod tests {
         assert_eq!(directive.reason.as_deref(), Some("x"));
     }
 
-    /// (n4) A `mod foo;` has no body, so an allow on it covers nothing that
-    /// follows it.
+    /// (n4) An allow on a `mod foo;` covers only the declaration's own
+    /// attributes, so it does not reach a site that follows the declaration.
     #[test]
     fn allow_on_a_bodyless_mod_does_not_reach_the_following_site() {
         let code =
@@ -915,5 +899,22 @@ mod tests {
         let sites = graph.sites(&name("domain"), &name("infra"));
         assert_eq!(sites.len(), 1, "{sites:#?}");
         assert!(sites[0].allow_directive("acyclic").is_none(), "{sites:#?}");
+    }
+
+    /// (n5) The same allow does cover a path in the declaration's own
+    /// attributes, as it does for the per-file rules, and stops at the
+    /// declaration: the `use` after it records no directive.
+    #[test]
+    fn allow_on_a_bodyless_mod_covers_a_path_in_its_own_attributes() {
+        let code = "#[arch_lint::allow(acyclic, reason = \"x\")]\n#[crate::infra::db::marker]\nmod foo;\nuse crate::infra::cache::Redis;\n";
+        let graph = collect("src/domain/service.rs", code);
+
+        let sites = graph.sites(&name("domain"), &name("infra"));
+        assert_eq!(sites.len(), 2, "{sites:#?}");
+        assert_eq!(sites[0].path, "crate::infra::db::marker");
+        let (source, directive) = sites[0].allow_directive("acyclic").expect("recorded");
+        assert_eq!(source, DirectiveSource::Scope);
+        assert_eq!(directive.reason.as_deref(), Some("x"));
+        assert!(sites[1].allow_directive("acyclic").is_none(), "{sites:#?}");
     }
 }

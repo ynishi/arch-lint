@@ -437,8 +437,6 @@ What is not followed:
   not followed. Write `self::db::connect()` to have it checked.
 - `extern crate self as me;` in a crate root makes `me` visible in every
   module of the crate; only the module that declares it is followed.
-- An `#[arch_lint::allow(..)]` on a `trait` suppresses the graph's sites inside
-  it but not the per-file rules' reports, as before.
 
 ## Real-World Example: Review Feedback to Rule
 

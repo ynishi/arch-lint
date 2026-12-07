@@ -58,6 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose import line the rule did not match. See `docs/declarative-rules.md`
   for what is not resolved.
 
+- **`#[arch_lint::allow(..)]` on a `trait` now suppresses `[[restrict-use]]`
+  (ALD001), `[[require-use]]` (ALD002), `[[deny-scope-dep]]` (ALD003) and
+  `[[layering]]` (ALD004) for everything inside the trait, as it already did
+  for the item rules (ALD005-ALD008) and the scope graph (ALD009-ALD011).**
+  Which items open an allow scope is now decided in one place for every
+  declarative rule. The same change makes an allow on a `mod foo;`
+  declaration cover the paths in that declaration's own attributes for the
+  scope graph too, as it already did for the per-file rules. Only
+  suppression widens: no new violation is reported, and a reason-less
+  `// arch-lint: allow(..)` comment inside such a trait no longer produces a
+  missing-reason warning, because the trait's attribute already covers it.
+
 ## [0.11.0] - 2026-10-21
 
 ### Added
