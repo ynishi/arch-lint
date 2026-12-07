@@ -20,7 +20,8 @@
 //! path `crate::infra::db::connect`), by the same
 //! `scope_dep::resolve_inline_target` `ALD003` uses. The site records the path
 //! as written. The names that are not followed are the ones `UseBindings` does
-//! not follow (glob imports, re-exports, type aliases, macros).
+//! not follow (glob imports other than `use super::*;` at the top of a module,
+//! re-exports, type aliases, macros).
 //!
 //! A name the `use` line itself already recorded a site for adds none where it
 //! is used. A graph site carries no rule, so an `allow` on the `use` line
@@ -791,6 +792,86 @@ mod tests {
         assert_eq!(sites.len(), 1, "{sites:#?}");
         assert_eq!(sites[0].kind, EdgeKind::Use);
         assert_eq!(sites[0].location.line, 1);
+    }
+
+    // ── names a nested `mod` takes from its parent ──
+
+    /// A nested `mod` takes `infra` from its parent with `use super::`.
+    const NESTED_USE_SUPER: &str = "use crate::infra;\nmod m {\n    use super::infra;\n    fn f() { infra::db::connect(); }\n}";
+
+    /// (C1) The glob form: the parent's `use` line reaches no scope, so the
+    /// name used in the nested `mod` is the one site, recorded as written.
+    #[test]
+    fn name_a_nested_mod_takes_with_a_super_glob_records_an_inline_site() {
+        let code = "use crate::infra;\nmod tests {\n    use super::*;\n    fn f() { infra::db::connect(); }\n}\n";
+        let graph = collect_in(narrow_scopes(), "src/domain/service.rs", code);
+
+        let sites = graph.sites(&name("domain"), &name("infra-db"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Inline);
+        assert_eq!(sites[0].path, "infra::db::connect", "the path as written");
+        assert_eq!(sites[0].location.line, 4);
+    }
+
+    /// (C2) The parent's `use` line recorded a site, so the nested `mod` adds
+    /// none for the name it took from it.
+    #[test]
+    fn use_line_that_recorded_a_site_leaves_the_name_a_nested_mod_took_alone() {
+        let graph = collect("src/domain/service.rs", NESTED_USE_SUPER);
+
+        let sites = graph.sites(&name("domain"), &name("infra"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Use);
+        assert_eq!(sites[0].location.line, 1);
+        assert_eq!(graph.edge_count(), 1);
+    }
+
+    /// (C3) A file in two scopes: the parent's `use` line recorded `infra →
+    /// app`, which settles the name for the nested `mod` too.
+    #[test]
+    fn file_in_two_scopes_records_no_site_for_the_nested_mod() {
+        let scopes = vec![
+            scope("app", &["src/**"]),
+            scope("infra", &["src/infra/*.rs"]),
+            scope("infra-db", &["src/infra/db/**"]),
+        ];
+        let graph = collect_in(scopes, "src/infra/cache.rs", NESTED_USE_SUPER);
+
+        assert!(graph.sites(&name("infra"), &name("infra-db")).is_empty());
+        assert!(graph.sites(&name("app"), &name("infra-db")).is_empty());
+    }
+
+    /// (C4) The nested `mod` takes `helpers` from a parent that took it with
+    /// `use super::` too: the module is `crate::domain::helpers`, not a
+    /// `helpers` under the parent, so no site is recorded for the narrower
+    /// scope.
+    #[test]
+    fn use_super_of_a_name_the_parent_took_with_use_super_records_no_wrong_site() {
+        let code = "use super::helpers;\nmod m {\n    use super::helpers;\n    fn f() { helpers::x(); }\n}\n";
+        let scopes = vec![
+            scope("domain", &["src/domain/**"]),
+            scope("sh", &["src/domain/service/helpers/x*"]),
+        ];
+        let graph = collect_in(scopes, "src/domain/service.rs", code);
+
+        assert!(graph.sites(&name("domain"), &name("sh")).is_empty());
+    }
+
+    /// (C5) An item of the parent is the relative path to it, so the site is
+    /// recorded as before.
+    #[test]
+    fn parents_mod_taken_with_use_super_records_an_inline_site() {
+        let code = "pub mod infra;\nmod wiring {\n    use super::infra;\n    fn f() { infra::db::connect(); }\n}\n";
+        let scopes = vec![
+            scope("root", &["src/lib.rs"]),
+            scope("infra-db", &["src/infra/db/**"]),
+        ];
+        let graph = collect_in(scopes, "src/lib.rs", code);
+
+        let sites = graph.sites(&name("root"), &name("infra-db"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Inline);
+        assert_eq!(sites[0].path, "infra::db::connect", "the path as written");
     }
 
     /// (n3) An allow on a `trait` is recorded on the sites inside it as a

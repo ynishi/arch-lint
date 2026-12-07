@@ -203,6 +203,16 @@ pub(crate) fn inline_path_to_string(path: &syn::Path) -> Option<String> {
     )
 }
 
+/// Returns `true` for a `self::` / `super::` prefixed path (including the
+/// bare `self` / `super`, which denotes the current / parent module itself).
+///
+/// Shared by `scope_dep` (which rewrites such a path to a `crate::` path) and
+/// `use_bindings` (which lifts one to another module), so that both agree on
+/// what counts as relative.
+fn is_relative_path(path: &str) -> bool {
+    path == "self" || path.starts_with("self::") || path == "super" || path.starts_with("super::")
+}
+
 // ────────────────────────────────────────────
 // Item walking (shared by the item-level rules)
 // ────────────────────────────────────────────

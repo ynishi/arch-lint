@@ -44,14 +44,17 @@ that points deeper than `use` can import still catches the short form. With
 `uuid::Uuid::new_v7`) ``), and so are `use uuid::Uuid as U;` with `U::new_v7()`
 and `use chrono::{self, Utc};` with `Utc::now()` against `chrono::Utc::now`.
 Names are looked up the way Rust does it: a `mod` does not see the imports of
-the enclosing module, a block sees them and its own `struct` / `enum` /
+the enclosing module (unless it takes them with `use super::`, see below), a
+block sees them and its own `struct` / `enum` /
 `trait` / `type` / `mod` (or a type parameter) hides one of the same name,
 and `Self` in an `impl` stands for the self type.
 
 A path is matched as written first, then through the import. The path through
 the import is tried only when the import itself (`uuid::Uuid`) is matched by
 neither `deny` nor `except` of that rule: the `use` line has already decided
-it. So with `deny = ["sqlx::**"]`, `use sqlx::Pool;` is the one report and
+it. For a name a nested `mod` takes from its parent, any `use` line on the way
+decides it: the parent's import, the nested `use super::X;` or the
+`use super::*;` line. So with `deny = ["sqlx::**"]`, `use sqlx::Pool;` is the one report and
 `Pool::connect()` after it adds none, and an allow on the `use` line still
 covers the places the name is used. A path is reported once.
 
@@ -64,12 +67,19 @@ What follows from that, and what is not followed:
 - A name that resolves to an item of the same file (`mod uuid { .. }`) is
   matched as written only, so it can hit a deny for an external crate of the
   same name, as before.
-- Glob imports (`use uuid::*;`, `use super::*;` in a nested `mod`), chains of
-  `use super::X` / `use crate::X`, `pub use` re-exports, type aliases,
-  qualified self types (`<Uuid>::new_v7()`), method call syntax and the inside
-  of macros are not resolved. A glob in an inner block can hide a named import
-  of the outer scope without being noticed; suppress such a report with an
-  allow.
+- A nested `mod` sees the names its parent binds when it takes them with
+  `use super::X;` or `use super::*;` (and `super::super::` for two levels),
+  as long as the parent is in the same file. A `use super::X;` at the top of a
+  file, whose parent is another file, stays as written (`super::X`), and so do
+  chains of `use crate::X` / `use self::X`. An item the parent declares itself
+  (`struct Item;`, `mod infra;`) is reached as the path to it from the nested
+  module (`super::Item`), the same as writing that path out.
+- Glob imports other than `use super::*;` at the top of a module
+  (`use uuid::*;`, or `use super::*;` inside a function body), `pub use`
+  re-exports, type aliases, qualified self types (`<Uuid>::new_v7()`), method
+  call syntax and the inside of macros are not resolved. A glob in an inner
+  block can hide a named import of the outer scope without being noticed;
+  suppress such a report with an allow.
 
 `[[deny-scope-dep]]` and `[[layering]]` follow the names a `use` binds for
 inline paths as well; see [Names bound by `use`](#names-bound-by-use).
@@ -383,8 +393,11 @@ such a path shows both, `` `infra::db::connect` (resolves to
 `crate::infra::db::connect`) ``, and the graph site keeps the path as written.
 
 The path through the name is considered only when the `use` line has not
-already decided that dependency, so the same dependency is not reported twice
-and an allow on the `use` line is not undone where the name is used:
+already decided that dependency (for a name a nested `mod` takes from its
+parent, any `use` line on the way: the parent's import, the nested
+`use super::X;` or the `use super::*;` line), so the same dependency is not
+reported twice and an allow on the `use` line is not undone where the name is
+used:
 
 - `[[deny-scope-dep]]` and `[[layering]]` decide it per rule. If the `use` line
   reaches a scope that the rule denies, the `use` line is the report (or the
@@ -404,9 +417,9 @@ and an allow on the `use` line is not undone where the name is used:
 
 What is not followed:
 
-- Everything `[[restrict-use]]` does not resolve: glob imports, `pub use`
-  re-exports, type aliases, qualified self types, method call syntax and the
-  inside of macros.
+- Everything `[[restrict-use]]` does not resolve (see above): globs other than
+  `use super::*;` at the top of a module, `pub use` re-exports, type aliases,
+  qualified self types, method call syntax and the inside of macros.
 - Only the type namespace is tracked, and of two imports of one name the first
   stands. With `use crate::app::db;` (a function) before
   `use crate::infra::db;` (a module), `db::pool::connect()` resolves to

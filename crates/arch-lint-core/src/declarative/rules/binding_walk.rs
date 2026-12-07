@@ -11,6 +11,12 @@
 //!   the inline `mod` blocks entered, so that a `self::` / `super::` path is
 //!   rewritten against the module the frame of names belongs to.
 //!
+//! The two are kept in step: the module frames of [`UseBindings`], less the
+//! file's own, are exactly the inline `mod` blocks of the module path. A
+//! `super::` that [`UseBindings`] lifts a path by is therefore a `super::` that
+//! the module path can pop, so a path lifted to the module it is read in gives
+//! the same `crate::` path as the line it was lifted from.
+//!
 //! A rule implements [`PathSink`] and receives every `use` item and every path
 //! together with a [`WalkCtx`]. It never opens a frame or tracks a module
 //! itself, so two rules cannot disagree about either.
@@ -286,9 +292,11 @@ impl<'ast, S: PathSink> Visit<'ast> for BindingWalk<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::super::render_path;
+    use super::super::scope_dep::resolve_relative_target_scopes;
     use super::super::test_support::parse_file;
-    use super::super::use_bindings::Resolution;
+    use super::super::use_bindings::{CheckedPath, Resolution};
     use super::*;
+    use crate::declarative::model::{DeclarativeConfig, GlobPattern, Scope, ScopeName};
 
     fn label(item: &ItemScope<'_>) -> String {
         match item {
@@ -466,16 +474,82 @@ mod tests {
         let mut resolver = Resolver::default();
         walk_file(&ast, Some(&[]), &mut resolver);
 
-        assert_eq!(
-            resolver.found,
-            [
-                Resolution::Imported {
-                    decided: Some("a::B".to_string()),
-                    full: "a::B::c".to_string(),
-                },
-                Resolution::Local,
-                Resolution::Unbound,
-            ]
+        let found: Vec<String> = resolver.found.iter().map(shown).collect();
+        assert_eq!(found, ["a::B::c [a::B]", "local", "unbound"]);
+    }
+
+    /// A resolution as one line: the full path and the lines that were checked.
+    fn shown(resolution: &Resolution) -> String {
+        match resolution {
+            Resolution::Imported { decided, full } => {
+                let lines: Vec<&str> = decided.iter().map(CheckedPath::as_written).collect();
+                format!("{full} [{}]", lines.join(", "))
+            }
+            Resolution::Local => "local".to_string(),
+            Resolution::Unbound => "unbound".to_string(),
+        }
+    }
+
+    /// Resolves every multi-segment path, with the module the walk is in.
+    #[derive(Default)]
+    struct ResolverAt {
+        found: Vec<(Option<Vec<String>>, Resolution)>,
+    }
+
+    impl PathSink for ResolverAt {
+        fn enter_item(&mut self, _item: &ItemScope<'_>) {}
+
+        fn exit_item(&mut self, _item: &ItemScope<'_>) {}
+
+        fn use_item(&mut self, _node: &syn::ItemUse, _at: &WalkCtx<'_>) {}
+
+        fn path(&mut self, node: &syn::Path, at: &WalkCtx<'_>) {
+            if node.segments.len() > 1 {
+                self.found.push((
+                    at.module().map(<[String]>::to_vec),
+                    at.bindings().resolve(node),
+                ));
+            }
+        }
+    }
+
+    /// The frames of names and the module path of the walk stay in step: a
+    /// `use super::Helper;` through two inline modules reaches, once rewritten
+    /// against the module the walk is in, the same `crate::` path as the same
+    /// line at the top of the file.
+    #[test]
+    fn lifted_super_paths_agree_with_the_module_path_of_the_walk() {
+        let ast = parse_file(
+            "use super::Helper;\nfn g() { Helper::new(); }\n\
+             mod a { use super::Helper; fn g() { Helper::new(); }\n\
+             mod b { use super::Helper; fn f() { Helper::new(); } } }",
         );
+        let mut resolver = ResolverAt::default();
+        walk_file(&ast, Some(&module(&["domain", "service"])), &mut resolver);
+
+        let config = DeclarativeConfig::new(
+            vec![Scope::new(
+                ScopeName::new("helper").unwrap(),
+                vec![GlobPattern::new("src/domain/Helper/**").unwrap()],
+            )],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(resolver.found.len(), 3);
+        for (at, resolution) in &resolver.found {
+            let Resolution::Imported { full, .. } = resolution else {
+                panic!("expected an import, got {resolution:?}");
+            };
+            let scopes = resolve_relative_target_scopes(
+                &config,
+                std::path::Path::new(""),
+                at.as_deref(),
+                full,
+            );
+            let names: Vec<&str> = scopes.iter().map(|s| s.as_str()).collect();
+            assert_eq!(names, ["helper"], "{at:?} {full}");
+        }
     }
 }

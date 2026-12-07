@@ -13,7 +13,7 @@ use crate::types::{Location, Violation};
 use super::allow_scope::ItemScope;
 use super::binding_walk::{walk_file, PathSink, WalkCtx};
 use super::suppress::ScopeMark;
-use super::use_bindings::Resolution;
+use super::use_bindings::{Checked, Resolution};
 use super::{expand_use_tree, inline_path_to_string, Decision, Suppressions};
 
 const RESTRICT_USE_NAME: &str = "restrict-use";
@@ -177,7 +177,7 @@ impl PathSink for RestrictUseVisitor<'_> {
         // so this never double-reports an import already flagged above.
         if let Some(spelled) = inline_path_to_string(node) {
             // Resolved on first need: most paths are denied by no rule.
-            let mut imported: Option<Option<(Option<String>, String)>> = None;
+            let mut imported: Option<Option<(Checked, String)>> = None;
             for (index, rule) in self.applicable.iter().enumerate() {
                 if !rule.check_inline() {
                     continue;
@@ -196,7 +196,7 @@ impl PathSink for RestrictUseVisitor<'_> {
                     })
                     .as_ref()
                     .filter(|(decided, full)| {
-                        !decided.as_deref().is_some_and(|d| rule.mentions(d))
+                        !decided.iter().any(|line| rule.mentions(line.as_written()))
                             && rule.is_denied(full)
                     })
                 {
@@ -1007,5 +1007,140 @@ mod tests {
                 .contains("`me::infra::db::connect` (resolves to `crate::infra::db::connect`)"),
             "{violations:#?}"
         );
+    }
+
+    // ── names a nested `mod` takes from its parent ──
+
+    /// The parent imports `Uuid`, the nested `mod` takes it with `use super::`.
+    const NESTED_USE_SUPER: &str = "use uuid::Uuid;\nmod inner {\n    use super::Uuid;\n    fn f() { let _ = Uuid::new_v7(); }\n}";
+
+    /// The same, with a glob.
+    const NESTED_GLOB_SUPER: &str = "use uuid::Uuid;\nmod tests {\n    use super::*;\n    fn t() { let _ = Uuid::new_v7(); }\n}";
+
+    #[test]
+    fn nested_mod_resolves_the_name_it_takes_with_use_super() {
+        let violations = check_names(NEW_V7, &[], NESTED_USE_SUPER);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 4);
+        assert_eq!(
+            violations[0].message,
+            "No id generation in domain.: `Uuid::new_v7` (resolves to `uuid::Uuid::new_v7`)"
+        );
+    }
+
+    #[test]
+    fn nested_mod_resolves_the_names_it_takes_with_a_super_glob() {
+        let violations = check_names(NEW_V7, &[], NESTED_GLOB_SUPER);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 4);
+        assert_eq!(
+            violations[0].message,
+            "No id generation in domain.: `Uuid::new_v7` (resolves to `uuid::Uuid::new_v7`)"
+        );
+    }
+
+    #[test]
+    fn own_item_hides_a_name_the_super_glob_brings() {
+        let code = "use uuid::Uuid;\nmod tests {\n    use super::*;\n    struct Uuid;\n    fn t() { let _ = Uuid::new_v7(); }\n}";
+        assert!(check_names(NEW_V7, &[], code).is_empty());
+    }
+
+    #[test]
+    fn super_super_climbs_two_modules_for_restrict_use() {
+        let code = "use uuid::Uuid;\nmod a {\n    mod b {\n        use super::super::Uuid;\n        fn f() { let _ = Uuid::new_v7(); }\n    }\n}";
+        let violations = check_names(NEW_V7, &[], code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 5);
+    }
+
+    #[test]
+    fn use_super_at_the_top_of_a_file_stays_as_written() {
+        let code = "use super::Uuid;\nfn f() { let _ = Uuid::new_v7(); }";
+        assert!(check_names(NEW_V7, &[], code).is_empty());
+
+        // The target is still `super::Uuid`, which a deny of that matches.
+        let violations = check_names(&["super::Uuid::new_v7"], &[], code);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0]
+            .message
+            .contains("(resolves to `super::Uuid::new_v7`)"));
+    }
+
+    #[test]
+    fn import_of_the_parent_decides_for_the_nested_mod_too() {
+        // (a) The parent's `use` line is the one report.
+        let violations = check_names(&["uuid::**"], &[], NESTED_USE_SUPER);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 1);
+
+        // (b) The parent's import is excepted, so the name is accepted.
+        assert!(check_names(&["uuid::**"], &["uuid::Uuid"], NESTED_USE_SUPER).is_empty());
+
+        // (c) An allow on the parent's `use` line covers the nested mod.
+        let allowed =
+            format!("// arch-lint: allow(no-id-gen) reason=\"legacy\"\n{NESTED_USE_SUPER}");
+        assert!(check_names(&["uuid::**"], &[], &allowed).is_empty());
+    }
+
+    #[test]
+    fn deny_of_super_paths_reports_the_use_line_once() {
+        // The nested `use super::Uuid;` line is denied, so it is the report
+        // and the name used after it adds none.
+        let deny = ["super::**", "uuid::Uuid::new_v7"];
+        let violations = check_names(&deny, &[], NESTED_USE_SUPER);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 3);
+
+        // The same for the glob line.
+        let violations = check_names(&deny, &[], NESTED_GLOB_SUPER);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 3);
+
+        // And for the `Self` of an `impl` for the name.
+        let code = "use uuid::Uuid;\nmod m {\n    use super::Uuid;\n    impl Tr for Uuid { fn f() { let _ = Self::new_v7(); } }\n}";
+        let violations = check_names(&deny, &[], code);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 3);
+    }
+
+    #[test]
+    fn use_super_of_a_name_the_parent_took_with_use_super_is_the_path_it_points_at() {
+        // The top of the file takes `Helper` from another file. The nested mod
+        // takes that name from the parent: `super::super::Helper`, not a
+        // `Helper` that sits under the parent.
+        let code = "use super::Helper;\nmod m {\n    use super::Helper;\n    fn f() { let _ = Helper::new(); }\n}";
+        assert!(check_names(&["super::Helper::new"], &[], code).is_empty());
+
+        let violations = check_names(&["super::super::Helper::new"], &[], code);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0]
+            .message
+            .contains("(resolves to `super::super::Helper::new`)"));
+    }
+
+    #[test]
+    fn use_super_of_an_item_of_the_parent_is_the_relative_path_to_it() {
+        let code =
+            "struct Item;\nmod m {\n    use super::Item;\n    fn f() { let _ = Item::f(); }\n}";
+        let violations = check_names(&["super::Item::f"], &[], code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0]
+            .message
+            .contains("`Item::f` (resolves to `super::Item::f`)"));
+    }
+
+    #[test]
+    fn self_of_an_impl_for_a_type_the_super_glob_brings_from_a_parent_mod() {
+        let code = "mod m { pub struct T; }\nmod tests {\n    use super::*;\n    impl Tr for m::T { fn x() { let _ = Self::f(); } }\n}";
+        // `Self` is `super::m::T`, the type of the parent's own `mod m`.
+        assert!(check_names(&["m::T::f"], &[], code).is_empty());
+
+        // A path written out is matched as written first, and still is.
+        let written = "mod m { pub struct T; }\nmod tests {\n    use super::*;\n    fn y() { let _ = m::T::f(); }\n}";
+        assert_eq!(check_names(&["m::T::f"], &[], written).len(), 1);
     }
 }
