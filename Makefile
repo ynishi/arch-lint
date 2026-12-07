@@ -1,4 +1,4 @@
-.PHONY: all build check test clippy fmt doc clean install publish publish-dry-run schema schema-check
+.PHONY: all build check test clippy fmt doc clean install publish publish-dry-run schema schema-check doc-pins
 
 # Default target
 all: check test
@@ -63,6 +63,11 @@ schema-check:
 	cargo run -q -p arch-lint-cli --locked --bin arch-lint -- schema --out target/arch-lint.schema.json.check
 	diff schema/arch-lint.schema.json target/arch-lint.schema.json.check; status=$$?; rm -f target/arch-lint.schema.json.check; exit $$status
 
+# Move the docs' release-tag pins to the workspace version (issue #31).
+# The rule is the module doc of crates/arch-lint-cli/tests/doc_pins.rs.
+doc-pins:
+	cargo test -q -p arch-lint-cli --locked --test doc_pins -- --ignored --nocapture write_doc_pins
+
 # Run all CI checks
 preflight: fmt-check clippy test
 
@@ -104,6 +109,7 @@ endif
 		Cargo.toml
 	rm -f Cargo.toml.bak
 	cargo check --workspace
+	$(MAKE) doc-pins
 	@echo "Version bumped to $(VERSION). Don't forget to commit!"
 
 # Show help
@@ -125,4 +131,5 @@ help:
 	@echo "  publish-dry-run- Test publishing without uploading"
 	@echo "  publish        - Publish all crates to crates.io"
 	@echo "  bump-version   - Bump version (VERSION=x.y.z required)"
+	@echo "  doc-pins       - Move docs' release-tag pins to the workspace version"
 	@echo "  help           - Show this help"
