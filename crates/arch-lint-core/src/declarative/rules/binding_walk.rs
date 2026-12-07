@@ -16,29 +16,15 @@
 //! itself, so two rules cannot disagree about either.
 //!
 //! Which item opens a suppression (`#[arch_lint::allow(..)]`) scope is not
-//! decided here. The walk only announces the items through
-//! [`PathSink::enter_item`] and [`PathSink::exit_item`], and each rule opens the
-//! scopes it always has.
+//! decided here either: it is [`ItemScope::of`]. The walk announces every item
+//! that answers `Some` through [`PathSink::enter_item`] and
+//! [`PathSink::exit_item`], and a sink opens a scope for each item it is
+//! announced, so it never picks among the kinds itself.
 
 use syn::visit::Visit;
 
+use super::allow_scope::ItemScope;
 use super::use_bindings::{Mark, UseBindings};
-
-/// An item the walk announces when it enters and leaves it.
-///
-/// These are the items a suppression scope can be opened by. The walk opens no
-/// scope for them: whether an item opens one is up to the sink.
-#[derive(Clone, Copy)]
-pub(crate) enum ItemScope<'a> {
-    /// A `mod`, with or without a body (`mod foo;` has none).
-    Mod(&'a syn::ItemMod),
-    /// A free `fn`.
-    Fn(&'a syn::ItemFn),
-    /// An `impl` block.
-    Impl(&'a syn::ItemImpl),
-    /// A `trait` definition.
-    Trait(&'a syn::ItemTrait),
-}
 
 /// The state of the walk at the position a callback is called for.
 pub(crate) struct WalkCtx<'w> {
@@ -64,7 +50,9 @@ impl<'w> WalkCtx<'w> {
 
 /// What a rule receives from [`walk_file`].
 pub(crate) trait PathSink {
-    /// An item is entered. Called before the item's name frames are opened.
+    /// An item that opens an allow scope is entered, wherever it is: at the top
+    /// of the file, in an inline `mod` or in a block. Called before the item's
+    /// name frames are opened.
     fn enter_item(&mut self, item: &ItemScope<'_>);
 
     /// The item is left. Called after the item's name frames are closed, so
@@ -108,36 +96,27 @@ struct BindingWalk<'s, S> {
 }
 
 impl<S: PathSink> BindingWalk<'_, S> {
-    /// Runs `body` inside the name frame that `frame` opens, announcing `item`
-    /// (when there is one) around it, and leaves both afterwards, so the two
-    /// cannot drift apart.
+    /// Runs `body` inside the name frame that `frame` opens, and leaves the
+    /// frame afterwards, so the two cannot drift apart.
     fn scoped(
         &mut self,
-        item: Option<ItemScope<'_>>,
         frame: impl FnOnce(&mut UseBindings) -> Mark,
         body: impl FnOnce(&mut Self),
     ) {
-        if let Some(item) = &item {
-            self.sink.enter_item(item);
-        }
         let mark = frame(&mut self.bindings);
         body(self);
         self.bindings.exit(mark);
-        if let Some(item) = &item {
-            self.sink.exit_item(item);
-        }
     }
 
     /// Opens only the frame for the type parameters of `generics`.
     fn with_generics(&mut self, generics: &syn::Generics, body: impl FnOnce(&mut Self)) {
-        self.scoped(None, |bindings| bindings.enter_generics(generics), body);
+        self.scoped(|bindings| bindings.enter_generics(generics), body);
     }
 
     /// Opens the frame for the type parameters of a struct, enum, union or
     /// trait, where `Self` is the item itself and not an enclosing `impl`.
     fn with_own_self(&mut self, generics: &syn::Generics, body: impl FnOnce(&mut Self)) {
         self.scoped(
-            None,
             |bindings| {
                 let mark = bindings.enter_generics(generics);
                 bindings.hide_self();
@@ -163,18 +142,31 @@ impl<S: PathSink> BindingWalk<'_, S> {
 impl<'ast, S: PathSink> Visit<'ast> for BindingWalk<'_, S> {
     fn visit_file(&mut self, node: &'ast syn::File) {
         self.scoped(
-            None,
             |bindings| bindings.enter_module(&node.items),
             |v| syn::visit::visit_file(v, node),
         );
     }
 
+    /// Every item passes through here, wherever it is (the file, an inline
+    /// `mod`, a block), so this is the one place the walk announces items, and
+    /// [`ItemScope::of`] the one place that says which. The announcement
+    /// wraps the per-kind hooks below, so it is made before the item's name
+    /// frames are opened and its exit after they are closed.
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        let Some(scope) = ItemScope::of(node) else {
+            syn::visit::visit_item(self, node);
+            return;
+        };
+        self.sink.enter_item(&scope);
+        syn::visit::visit_item(self, node);
+        self.sink.exit_item(&scope);
+    }
+
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         self.scoped(
-            Some(ItemScope::Mod(node)),
             |bindings| match &node.content {
                 Some((_, items)) => bindings.enter_module(items),
-                // `mod foo;` has no body to scope: open nothing.
+                // `mod foo;` has no body to scope: bind no names.
                 None => bindings.enter_block(&[]),
             },
             |v| {
@@ -194,7 +186,6 @@ impl<'ast, S: PathSink> Visit<'ast> for BindingWalk<'_, S> {
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
         self.scoped(
-            None,
             |bindings| bindings.enter_block(&node.stmts),
             |v| syn::visit::visit_block(v, node),
         );
@@ -202,7 +193,6 @@ impl<'ast, S: PathSink> Visit<'ast> for BindingWalk<'_, S> {
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         self.scoped(
-            Some(ItemScope::Fn(node)),
             |bindings| bindings.enter_generics(&node.sig.generics),
             |v| syn::visit::visit_item_fn(v, node),
         );
@@ -210,7 +200,6 @@ impl<'ast, S: PathSink> Visit<'ast> for BindingWalk<'_, S> {
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         self.scoped(
-            Some(ItemScope::Impl(node)),
             |bindings| {
                 // `Self` is bound inside the generics, so a type parameter
                 // as the self type is seen; `exit` leaves both frames.
@@ -224,7 +213,6 @@ impl<'ast, S: PathSink> Visit<'ast> for BindingWalk<'_, S> {
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
         self.scoped(
-            Some(ItemScope::Trait(node)),
             |bindings| {
                 let mark = bindings.enter_generics(&node.generics);
                 bindings.hide_self();
@@ -376,6 +364,25 @@ mod tests {
                 "enter impl",
                 "path e::f @x",
                 "exit impl",
+            ]
+        );
+    }
+
+    #[test]
+    fn item_in_a_block_is_announced() {
+        let events = walk(
+            "fn f() { trait L { fn g() { a::b(); } } }",
+            Some(&module(&["x"])),
+        );
+
+        assert_eq!(
+            events,
+            [
+                "enter fn f",
+                "enter trait L",
+                "path a::b @x",
+                "exit trait L",
+                "exit fn f",
             ]
         );
     }

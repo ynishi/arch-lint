@@ -1,0 +1,39 @@
+[[scopes]]
+name = "handler"
+paths = ["src/handler/**"]
+
+[[scopes]]
+name = "domain"
+paths = ["src/domain/**"]
+
+[[scopes]]
+name = "infra"
+paths = ["src/infra/**"]
+
+[[restrict-use]]
+name = "no-sqlx-in-domain"
+scope = "domain"
+deny = ["sqlx::**"]
+message = "Domain must be DB-agnostic."
+severity = "error"
+
+[[require-use]]
+name = "prefer-tracing"
+files = ["src/domain/**"]
+prefer = "tracing"
+over = ["log"]
+message = "Use tracing, not log."
+severity = "warning"
+
+[[deny-scope-dep]]
+name = "domain-not-on-infra"
+from = "domain"
+to = ["infra"]
+message = "Domain must not depend on infra."
+severity = "error"
+
+[[layering]]
+name = "clean-arch"
+order = ["handler", "domain", "infra"]
+message = "Layers may only depend downward."
+severity = "error"

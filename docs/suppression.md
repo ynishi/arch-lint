@@ -124,12 +124,26 @@ use sqlx::Pool;
 #[derive(sqlx::FromRow)]
 pub struct User { pub id: i64 }
 
-// Attribute on an enclosing mod / fn / impl, covering everything inside it
+// Attribute on an enclosing mod / fn / impl / trait, covering everything inside it
 #[arch_lint::allow(layering, reason = "composition root wires the layers")]
 pub fn wire() {
     let _ = crate::handler::api::list_users;
 }
 ```
+
+The same items open a scope for every declarative rule: a `mod`, a `fn`, an
+`impl` and a `trait`. An attribute on a `trait` covers its default methods and
+everything else inside it. A `mod foo;` declaration covers only its own
+attributes, since the file it names is checked on its own: suppress inside that
+file with an attribute on the items there. Here `fn` means a free function: an
+attribute on a method inside an `impl` or a `trait` does not open a scope for
+`[[restrict-use]]`, `[[require-use]]` and the scope rules (ALD001-ALD004) or
+the scope graph (ALD009-ALD011), so put it on the `impl` or `trait`, or use a
+comment on the line.
+
+This is wider than the built-in rules, which open a scope for a module, a
+function and an `impl` only: the same attribute on a `trait` suppresses a
+declarative rule but not a built-in one.
 
 Unlike some built-in rules, declarative rules are **not** switched off inside
 `#[cfg(test)]` modules or `#[test]` functions: they express architecture
