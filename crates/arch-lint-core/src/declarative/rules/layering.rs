@@ -354,4 +354,19 @@ mod tests {
         assert_eq!(violations[0].location.line, 1);
         assert!(!violations[0].message.contains("resolves to"));
     }
+
+    /// (L1) A nested `mod` that takes the imported module from its parent with
+    /// `use super::` reaches the narrower layer through it, as the parent does.
+    #[test]
+    fn layering_follows_a_name_a_nested_mod_takes_from_its_parent() {
+        let code = "use crate::handler;\nmod m {\n    use super::handler;\n    fn f() { handler::api::route(); }\n}";
+        let violations = check_handler_above_infra("src/handler/api/**", code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].code, LAYERING_CODE);
+        assert_eq!(violations[0].location.line, 4);
+        assert!(violations[0]
+            .message
+            .contains("`handler::api::route` (resolves to `crate::handler::api::route`)"));
+    }
 }

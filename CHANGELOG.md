@@ -23,6 +23,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directives keep working. See `docs/declarative-rules.md` for what is not
   followed.
 
+- **Names that a nested `mod` takes from its parent with `use super::X;` or
+  `use super::*;` are now resolved, for `[[restrict-use]]` (ALD001), the scope
+  rules (ALD003, ALD004) and the scope graph (ALD009-ALD011, `arch-lint graph`).**
+  With `use uuid::Uuid;` at the top of a file, `Uuid::new_v7()` inside
+  `mod tests { use super::*; .. }` is now matched as `uuid::Uuid::new_v7`, as it
+  is in the parent. Only modules inside the same file are followed; a
+  `use super::X;` at the top of a file stays as written. A name that a `use`
+  line on the way (the parent's import, the nested `use super::X;` or the
+  `use super::*;` line) already decided for a rule is not reported again where
+  it is used, so existing reports and `allow` directives keep working. New
+  reports and graph sites can appear where a nested module uses such a name.
+  Some reports go away: a nested module that takes a name its parent itself
+  imported with `use super::X;` now resolves it to the module that `use`
+  points at (`super::super::X`), not to a module `X` under the parent, so a
+  `deny` pattern or a scope that only matched that wrong path no longer does;
+  and `Self` of an `impl` for a type that `use super::*;` brings from the
+  parent's own `mod` is now `super::m::T`, not `m::T`.
+
 ### Fixed
 
 - **`extern crate self as me;` now binds `me` to the crate root, so `me::x` is

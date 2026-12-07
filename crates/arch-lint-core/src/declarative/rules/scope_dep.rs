@@ -13,7 +13,7 @@ use crate::types::{Location, Violation};
 use super::binding_walk::{walk_file, ItemScope, PathSink, WalkCtx};
 use super::suppress::ScopeMark;
 use super::use_bindings::Resolution;
-use super::{expand_use_tree, inline_path_to_string, Decision, Suppressions};
+use super::{expand_use_tree, inline_path_to_string, is_relative_path, Decision, Suppressions};
 
 const SCOPE_DEP_NAME: &str = "deny-scope-dep";
 const SCOPE_DEP_CODE: &str = "ALD003";
@@ -52,8 +52,9 @@ const SCOPE_DEP_CODE: &str = "ALD003";
 ///   (`use other_crate::...`, `use app_infra as infra;`) and `pub use`
 ///   re-export chasing are not followed
 /// - Names a `use` binds are followed for inline paths only as far as
-///   `UseBindings` goes: glob imports, re-exports, type aliases, qualified self
-///   types and the inside of macros are not. Only the type namespace is
+///   `UseBindings` goes: glob imports other than `use super::*;` at the top of
+///   a module, re-exports, type aliases, qualified self types and the inside of
+///   macros are not. Only the type namespace is
 ///   tracked, and for a name imported twice the first import wins, so with
 ///   `use crate::app::db;` (a function) before `use crate::infra::db;` (a
 ///   module), `db::pool::connect()` resolves to `crate::app::db::pool::connect`
@@ -221,12 +222,6 @@ pub(super) fn resolve_target_scopes<'a>(
     vec![]
 }
 
-/// Returns `true` for a `self::` / `super::` prefixed path (including the
-/// bare `self` / `super`, which denotes the current / parent module itself).
-pub(super) fn is_relative_path(path: &str) -> bool {
-    path == "self" || path.starts_with("self::") || path == "super" || path.starts_with("super::")
-}
-
 /// Rewrites a `self::` or `super::` path relative to `current_module` into
 /// the equivalent `crate::`-prefixed path. `current_module` is the module
 /// path of the file (or inline `mod` block) containing the reference, in
@@ -375,8 +370,9 @@ impl<'a> InlineTarget<'a> {
 /// The path as written is tried first, exactly as before names bound by `use`
 /// were followed. When it reaches no scope and its first segment is bound by
 /// an import at the position of `at`, the path through that binding is tried
-/// (`self::` / `super::` in it are rewritten against `at.module()`, the module
-/// the binding was made in). `None` when the path is not a qualified path,
+/// (`self::` / `super::` in it are rewritten against `at.module()`: a binding
+/// that a parent module made is already lifted to the module of `at`).
+/// `None` when the path is not a qualified path,
 /// reaches no scope, or starts with an item of the file itself or a name
 /// nothing binds.
 pub(super) fn resolve_inline_target<'a>(
@@ -402,9 +398,17 @@ pub(super) fn resolve_inline_target<'a>(
             if scopes.is_empty() {
                 return None;
             }
-            let import_reached = decided.as_deref().map_or_else(Vec::new, |decided| {
-                resolve_relative_target_scopes(config, crate_root, at.module(), decided)
-            });
+            let import_reached: Vec<&ScopeName> = decided
+                .iter()
+                .flat_map(|line| {
+                    resolve_relative_target_scopes(
+                        config,
+                        crate_root,
+                        at.module(),
+                        &line.as_seen_here(),
+                    )
+                })
+                .collect();
             // Carry the path that was actually matched: a `self::` / `super::`
             // target says nothing to the reader of a report until it is
             // anchored at the crate root.
@@ -1515,5 +1519,219 @@ mod tests {
         assert_eq!(violations.len(), 1, "{violations:#?}");
         assert_eq!(violations[0].location.line, 1);
         assert!(!violations[0].message.contains("resolves to"));
+    }
+
+    // ── names a nested `mod` takes from its parent ──
+
+    /// Like `check_with`, for the file `path`.
+    fn check_file(
+        path: &str,
+        scopes: Vec<Scope>,
+        deps: Vec<ScopeDep>,
+        code: &str,
+    ) -> Vec<Violation> {
+        let config = Arc::new(DeclarativeConfig::new(scopes, vec![], vec![], deps).unwrap());
+        let rule = ScopeDepRule::new(config);
+        let ctx = make_ctx(path, code);
+        let ast = parse_file(code);
+        rule.check(&ctx, &ast)
+    }
+
+    /// A nested `mod` takes `infra` from its parent with `use super::`.
+    const NESTED_USE_SUPER: &str = "use crate::infra;\nmod m {\n    use super::infra;\n    fn f() { infra::db::connect(); }\n}";
+
+    /// The same, with a glob.
+    const NESTED_GLOB_SUPER: &str = "use crate::infra;\nmod tests {\n    use super::*;\n    fn f() { infra::db::connect(); }\n}";
+
+    const RESOLVED_CONNECT: &str = "`infra::db::connect` (resolves to `crate::infra::db::connect`)";
+
+    /// S1 The `use` line of the parent reaches no scope, and the nested `mod`
+    /// uses the name it took from it.
+    #[test]
+    fn nested_mod_follows_the_name_it_takes_with_use_super() {
+        let violations = check_infra(NARROW, NESTED_USE_SUPER);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 4);
+        assert_eq!(
+            violations[0].message,
+            "Domain must not depend on infra.: `infra::db::connect` \
+             (resolves to `crate::infra::db::connect`) \
+             (scope `domain` \u{2192} scope `infra`)"
+        );
+    }
+
+    /// S2 The parent's `use` line reaches the scope: it is the one report.
+    #[test]
+    fn parents_use_line_is_the_one_report_for_the_nested_mod() {
+        let violations = check_infra(&["src/infra/**"], NESTED_USE_SUPER);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 1);
+        assert!(!violations[0].message.contains("resolves to"));
+    }
+
+    /// S3 An allow on the parent's `use` line covers the nested `mod`.
+    #[test]
+    fn allow_on_the_parents_use_line_covers_the_nested_mod() {
+        let code = format!(
+            "// arch-lint: allow(no-domain-to-infra) reason=\"wiring\"\n{NESTED_USE_SUPER}"
+        );
+        assert!(check_infra(&["src/infra/**"], &code).is_empty());
+    }
+
+    /// S4
+    #[test]
+    fn nested_mod_follows_the_names_it_takes_with_a_super_glob() {
+        let violations = check_infra(NARROW, NESTED_GLOB_SUPER);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 4);
+        assert!(violations[0].message.contains(RESOLVED_CONNECT));
+    }
+
+    /// S5 The `use` line of the parent decided for `deny-infra` only: the
+    /// other rule, which denies the narrower scope, reports where it is used.
+    #[test]
+    fn parents_use_line_decides_per_rule_for_the_nested_mod() {
+        let violations = check_with(
+            vec![
+                scope("domain", &["src/domain/**"]),
+                scope("infra", &["src/infra/mod.rs"]),
+                scope("infra-db", &["src/infra/db/**"]),
+            ],
+            vec![
+                deny("deny-infra", &["infra"]),
+                deny("deny-infra-db", &["infra-db"]),
+            ],
+            NESTED_USE_SUPER,
+        );
+
+        assert_eq!(violations.len(), 2, "{violations:#?}");
+        let on_use_line: Vec<&str> = violations
+            .iter()
+            .filter(|v| v.location.line == 1)
+            .map(|v| v.rule.as_str())
+            .collect();
+        let on_inline_path: Vec<&str> = violations
+            .iter()
+            .filter(|v| v.location.line == 4)
+            .map(|v| v.rule.as_str())
+            .collect();
+        assert_eq!(on_use_line, ["deny-infra"]);
+        assert_eq!(on_inline_path, ["deny-infra-db"]);
+    }
+
+    /// S6 A file in two scopes: the lines that named `infra` reach `app` and
+    /// `infra`, neither of which the rule denies, so it is not decided.
+    #[test]
+    fn lines_that_reach_no_denied_scope_leave_the_nested_mod_undecided() {
+        let violations = check_file(
+            "src/infra/cache.rs",
+            vec![
+                scope("app", &["src/**"]),
+                scope("infra", &["src/infra/*.rs"]),
+                scope("infra-db", &["src/infra/db/**"]),
+            ],
+            vec![ScopeDep::new(
+                Some("no-infra-to-infra-db".to_string()),
+                ScopeName::new("infra").unwrap(),
+                vec![ScopeName::new("infra-db").unwrap()],
+                "Infra must not depend on infra-db.".to_string(),
+                None,
+                Severity::Error,
+            )],
+            NESTED_USE_SUPER,
+        );
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 4);
+        assert!(violations[0].message.contains(RESOLVED_CONNECT));
+    }
+
+    /// S8 The parent took `infra` from another file with a relative path: the
+    /// nested `mod` has to climb one more level to reach it.
+    #[test]
+    fn relative_target_of_the_parent_is_lifted_to_the_nested_mod() {
+        let code = "use super::super::infra;\nmod m {\n    use super::infra;\n    fn f() { infra::db::connect(); }\n}";
+        let violations = check_infra(NARROW, code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 4);
+        assert!(violations[0].message.contains(RESOLVED_CONNECT));
+    }
+
+    /// S9 `extern crate self` of the parent, seen through a glob.
+    #[test]
+    fn extern_crate_self_of_the_parent_is_seen_through_a_super_glob() {
+        let code = "extern crate self as me;\nmod wiring {\n    use super::*;\n    fn f() { me::infra::db::connect(); }\n}\n";
+        let violations = check_infra(&["src/infra/**"], code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 4);
+        assert!(violations[0]
+            .message
+            .contains("`me::infra::db::connect` (resolves to `crate::infra::db::connect`)"));
+    }
+
+    /// S10 The parent took `helpers` with `use super::`, and so does the
+    /// nested `mod`: it is the module the parent's `use` points at
+    /// (`crate::domain::helpers`), not a `helpers` under the parent, so a scope
+    /// that only the second path reached no longer reports.
+    #[test]
+    fn use_super_of_a_name_the_parent_took_with_use_super_reaches_the_right_module() {
+        let code = "use super::helpers;\nmod m {\n    use super::helpers;\n    fn f() { helpers::x(); }\n}";
+        let violations = check_with(
+            vec![
+                scope("domain", &["src/domain/**"]),
+                scope("sh", &["src/domain/service/helpers/x*"]),
+            ],
+            vec![deny("no-domain-to-sh", &["sh"])],
+            code,
+        );
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// S12 An item of the parent (`pub mod infra;`) is reached as the relative
+    /// path to it, which is what a written `super::infra` would be.
+    #[test]
+    fn parents_mod_is_reached_as_the_relative_path_through_use_super() {
+        let code = "pub mod infra;\nmod wiring {\n    use super::infra;\n    fn f() { infra::db::connect(); }\n}";
+        let violations = check_root_to_infra_db(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 4);
+        assert!(violations[0].message.contains(RESOLVED_CONNECT));
+    }
+
+    /// S13 The same item, through a glob.
+    #[test]
+    fn parents_mod_is_reached_as_the_relative_path_through_a_super_glob() {
+        let code = "pub mod infra;\nmod tests {\n    use super::*;\n    fn t() { infra::db::connect(); }\n}";
+        let violations = check_root_to_infra_db(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 4);
+        assert!(violations[0].message.contains(RESOLVED_CONNECT));
+    }
+
+    /// `src/lib.rs` is in `root`, which must not depend on `infra-db`.
+    fn check_root_to_infra_db(code: &str) -> Vec<Violation> {
+        check_file(
+            "src/lib.rs",
+            vec![
+                scope("root", &["src/lib.rs"]),
+                scope("infra-db", &["src/infra/db/**"]),
+            ],
+            vec![ScopeDep::new(
+                Some("no-root-to-infra-db".to_string()),
+                ScopeName::new("root").unwrap(),
+                vec![ScopeName::new("infra-db").unwrap()],
+                "Root must not depend on infra-db.".to_string(),
+                None,
+                Severity::Error,
+            )],
+            code,
+        )
     }
 }
