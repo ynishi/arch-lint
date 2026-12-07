@@ -4,13 +4,15 @@
 use std::sync::Arc;
 
 use syn::spanned::Spanned;
-use syn::visit::Visit;
 
 use crate::context::FileContext;
-use crate::declarative::model::{DeclarativeConfig, ScopeDep};
+use crate::declarative::model::{DeclarativeConfig, ScopeDep, ScopeName};
 use crate::rule::Rule;
 use crate::types::{Location, Violation};
 
+use super::binding_walk::{walk_file, ItemScope, PathSink, WalkCtx};
+use super::suppress::ScopeMark;
+use super::use_bindings::Resolution;
 use super::{expand_use_tree, inline_path_to_string, Decision, Suppressions};
 
 const SCOPE_DEP_NAME: &str = "deny-scope-dep";
@@ -30,11 +32,36 @@ const SCOPE_DEP_CODE: &str = "ALD003";
 ///
 /// Inline path checking can be disabled per rule with `check-inline = false`.
 ///
+/// An inline path is resolved as written, and, when that reaches no scope,
+/// through the name its first segment is bound to by the file's `use`
+/// declarations: with `use crate::infra;` in scope, `infra::db::connect()` is
+/// the path `crate::infra::db::connect` (see `UseBindings` for what is
+/// resolved). The report shows both,
+/// `` `infra::db::connect` (resolves to `crate::infra::db::connect`) ``. The
+/// resolved path is considered only when the `use` line did not reach a scope
+/// that the same rule denies: the `use` line has already decided that
+/// dependency, so it is reported there once, and an allow on the `use` line is
+/// not undone where the name is used. This matters when a scope is narrower
+/// than the module that is imported (scope `src/infra/db/**` and
+/// `use crate::infra;`), where the `use` line reaches no scope at all.
+///
 /// # Limitations (v1)
 ///
 /// - Resolves `crate::`, `self::` and `super::` paths; bare paths
 ///   (`use infra::db;`, edition-2015 style), cross-crate paths
-///   (`use other_crate::...`) and `pub use` re-export chasing are not followed
+///   (`use other_crate::...`, `use app_infra as infra;`) and `pub use`
+///   re-export chasing are not followed
+/// - Names a `use` binds are followed for inline paths only as far as
+///   `UseBindings` goes: glob imports, re-exports, type aliases, qualified self
+///   types and the inside of macros are not. Only the type namespace is
+///   tracked, and for a name imported twice the first import wins, so with
+///   `use crate::app::db;` (a function) before `use crate::infra::db;` (a
+///   module), `db::pool::connect()` resolves to `crate::app::db::pool::connect`
+///   and a reference into an infra scope is missed
+/// - `use a::{self};` is still the path `a::self` as a `use` line, so a scope
+///   whose glob names the module file exactly (`src/infra/mod.rs`) is not
+///   reached by that line; `a::...` inline paths through the name it binds
+///   are reached
 /// - Assumes standard `<package>/src/` layout for module-to-file mapping;
 ///   `[lib] path` / `[[bin]] path` overrides are ignored
 /// - `self::` / `super::` are resolved only for files under the package's
@@ -111,9 +138,9 @@ pub(super) struct ScopeDepVisitor<'a> {
     /// order.
     pub(super) scopes: Suppressions,
     pub(super) violations: Vec<Violation>,
-    /// Names of the inline `mod` blocks currently being visited, outermost
-    /// first. Empty at the top level of the file.
-    mod_stack: Vec<String>,
+    /// One entry per item the walk is inside: the suppression scope it opened,
+    /// if it opens one.
+    marks: Vec<Option<ScopeMark>>,
 }
 
 impl<'a> ScopeDepVisitor<'a> {
@@ -132,34 +159,16 @@ impl<'a> ScopeDepVisitor<'a> {
             code,
             scopes,
             violations: Vec::new(),
-            mod_stack: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
-    /// Visits `ast` and returns the violations collected.
+    /// Walks `ast` and returns the violations collected.
     pub(super) fn run(mut self, ast: &syn::File) -> Vec<Violation> {
-        self.visit_file(ast);
+        let ctx = self.ctx;
+        walk_file(ast, ctx.crate_module(), &mut self);
         self.violations
     }
-
-    /// The module path at the visitor's current position: the file's own
-    /// module path ([`FileContext::crate_module`]), plus the inline `mod`
-    /// blocks currently entered. `None` when the file itself has no
-    /// crate-relative module path, in which case `self::` / `super::` paths
-    /// never resolve.
-    fn current_module(&self) -> Option<Vec<String>> {
-        module_at(self.ctx, &self.mod_stack)
-    }
-}
-
-/// The module path inside `ctx`'s file after entering the inline `mod`
-/// blocks `mod_stack` (outermost first): the file's own
-/// [`FileContext::crate_module`] followed by `mod_stack`. `None` when the file
-/// has no crate-relative module path.
-pub(super) fn module_at(ctx: &FileContext<'_>, mod_stack: &[String]) -> Option<Vec<String>> {
-    let mut module = ctx.crate_module()?.to_vec();
-    module.extend(mod_stack.iter().cloned());
-    Some(module)
 }
 
 /// Converts a `crate::x::y::z` module path to candidate file paths
@@ -274,9 +283,9 @@ fn rewrite_relative_path(path: &str, current_module: &[String]) -> Option<String
 /// them would require resolving `pub use` re-export chains, which is out of
 /// scope (see [`ScopeDepRule`] limitations).
 ///
-/// Callers should pass `current_module` only when `path` actually needs it
-/// (`is_relative_path(path)`), so a `crate::`/bare/external path never pays
-/// for computing the caller's current module.
+/// `current_module` is read only when `path` is relative
+/// (`is_relative_path(path)`); callers pass the module the walk is in
+/// ([`WalkCtx::module`]), which the walk keeps up to date at no extra cost.
 pub(super) fn resolve_relative_target_scopes<'a>(
     config: &'a DeclarativeConfig,
     crate_root: &std::path::Path,
@@ -298,45 +307,163 @@ pub(super) fn resolve_relative_target_scopes<'a>(
     vec![]
 }
 
-impl<'ast> Visit<'ast> for ScopeDepVisitor<'_> {
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let mark = self.scopes.enter_item_mod(&node.attrs);
-        let pushed_mod = node.content.is_some();
-        if pushed_mod {
-            self.mod_stack.push(node.ident.to_string());
+/// How an inline path reached the scopes of an [`InlineTarget`].
+pub(super) enum InlineVia<'a> {
+    /// The path as written reached a scope.
+    Written,
+    /// The path as written reached none, and its first segment is bound by an
+    /// import: a `use` leaf, the `Self` of an `impl`, or an `extern crate`.
+    Import {
+        /// The path through the binding (`crate::infra::db::connect` for
+        /// `infra::db::connect` with `use crate::infra;`), with a leading
+        /// `self::` / `super::` rewritten to the `crate::` path it was
+        /// matched as.
+        full: String,
+        /// The scopes the import itself reached: the `use` leaf, or for `Self`
+        /// the self type of the `impl`. Empty when no line checked it
+        /// (`extern crate`) or when it reached no scope.
+        import_reached: Vec<&'a ScopeName>,
+    },
+}
+
+/// The scopes an inline path reaches, and how.
+///
+/// Built only by [`resolve_inline_target`], the one place that decides what an
+/// inline path refers to; [`InlineTarget::undecided`] is the one place that
+/// decides whether the import already settled the dependency.
+pub(super) struct InlineTarget<'a> {
+    scopes: Vec<&'a ScopeName>,
+    via: InlineVia<'a>,
+    /// The path as written.
+    written: String,
+}
+
+impl<'a> InlineTarget<'a> {
+    /// The path as written, which is what a report and a graph site show.
+    pub(super) fn written(&self) -> &str {
+        &self.written
+    }
+
+    /// How the scopes were reached.
+    pub(super) fn via(&self) -> &InlineVia<'a> {
+        &self.via
+    }
+
+    /// The scopes this reference reaches that the import has not already
+    /// settled.
+    ///
+    /// `concerns` says, for the caller, whether the import has done something
+    /// about a scope: a rule that denies the scope has reported or suppressed
+    /// it on the import, the graph has recorded a site for it. When the import
+    /// reached any scope the caller is concerned with, the import decided and
+    /// nothing is left: reporting the same dependency again where the name is
+    /// used would double it, or break an allow that sits on the import. A path
+    /// that reached a scope as written has no import to defer to and keeps all
+    /// of them.
+    pub(super) fn undecided(&self, concerns: impl Fn(&ScopeName) -> bool) -> &[&'a ScopeName] {
+        if let InlineVia::Import { import_reached, .. } = &self.via {
+            if import_reached.iter().any(|&scope| concerns(scope)) {
+                return &[];
+            }
         }
-        syn::visit::visit_item_mod(self, node);
-        if pushed_mod {
-            self.mod_stack.pop();
+        &self.scopes
+    }
+}
+
+/// Resolves what an inline path refers to, in terms of scopes.
+///
+/// The path as written is tried first, exactly as before names bound by `use`
+/// were followed. When it reaches no scope and its first segment is bound by
+/// an import at the position of `at`, the path through that binding is tried
+/// (`self::` / `super::` in it are rewritten against `at.module()`, the module
+/// the binding was made in). `None` when the path is not a qualified path,
+/// reaches no scope, or starts with an item of the file itself or a name
+/// nothing binds.
+pub(super) fn resolve_inline_target<'a>(
+    config: &'a DeclarativeConfig,
+    crate_root: &std::path::Path,
+    node: &syn::Path,
+    at: &WalkCtx<'_>,
+) -> Option<InlineTarget<'a>> {
+    let written = inline_path_to_string(node)?;
+
+    let scopes = resolve_relative_target_scopes(config, crate_root, at.module(), &written);
+    if !scopes.is_empty() {
+        return Some(InlineTarget {
+            scopes,
+            via: InlineVia::Written,
+            written,
+        });
+    }
+
+    match at.bindings().resolve(node) {
+        Resolution::Imported { decided, full } => {
+            let scopes = resolve_relative_target_scopes(config, crate_root, at.module(), &full);
+            if scopes.is_empty() {
+                return None;
+            }
+            let import_reached = decided.as_deref().map_or_else(Vec::new, |decided| {
+                resolve_relative_target_scopes(config, crate_root, at.module(), decided)
+            });
+            // Carry the path that was actually matched: a `self::` / `super::`
+            // target says nothing to the reader of a report until it is
+            // anchored at the crate root.
+            let full = match at.module() {
+                Some(module) if is_relative_path(&full) => {
+                    rewrite_relative_path(&full, module).unwrap_or(full)
+                }
+                _ => full,
+            };
+            Some(InlineTarget {
+                scopes,
+                via: InlineVia::Import {
+                    full,
+                    import_reached,
+                },
+                written,
+            })
         }
-        self.scopes.exit(mark);
+        Resolution::Local | Resolution::Unbound => None,
+    }
+}
+
+/// How an inline path is shown in a report: as written, plus the path through
+/// the import when that is what reached the scope.
+fn shown(target: &InlineTarget<'_>) -> String {
+    match target.via() {
+        InlineVia::Written => format!("`{}`", target.written()),
+        InlineVia::Import { full, .. } => {
+            format!("`{}` (resolves to `{full}`)", target.written())
+        }
+    }
+}
+
+impl PathSink for ScopeDepVisitor<'_> {
+    fn enter_item(&mut self, item: &ItemScope<'_>) {
+        let mark = match item {
+            ItemScope::Mod(node) => Some(self.scopes.enter_item_mod(&node.attrs)),
+            ItemScope::Fn(node) => Some(self.scopes.enter_item_fn(&node.attrs)),
+            ItemScope::Impl(node) => Some(self.scopes.enter_block(&node.attrs)),
+            // An allow on a trait has never opened a scope for this rule.
+            ItemScope::Trait(_) => None,
+        };
+        self.marks.push(mark);
     }
 
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        let mark = self.scopes.enter_item_fn(&node.attrs);
-        syn::visit::visit_item_fn(self, node);
-        self.scopes.exit(mark);
+    fn exit_item(&mut self, _item: &ItemScope<'_>) {
+        if let Some(Some(mark)) = self.marks.pop() {
+            self.scopes.exit(mark);
+        }
     }
 
-    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        let mark = self.scopes.enter_block(&node.attrs);
-        syn::visit::visit_item_impl(self, node);
-        self.scopes.exit(mark);
-    }
-
-    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+    fn use_item(&mut self, node: &syn::ItemUse, at: &WalkCtx<'_>) {
         let resolved = expand_use_tree(&node.tree, "");
 
         for use_item in &resolved {
-            // Only `self::`/`super::` paths need the current module; a
-            // `crate::`/bare/external path never pays for computing it.
-            let current_module = is_relative_path(&use_item.path)
-                .then(|| self.current_module())
-                .flatten();
             let target_scopes = resolve_relative_target_scopes(
                 self.config,
                 self.ctx.crate_root(),
-                current_module.as_deref(),
+                at.module(),
                 &use_item.path,
             );
 
@@ -385,71 +512,62 @@ impl<'ast> Visit<'ast> for ScopeDepVisitor<'_> {
                 }
             }
         }
-
-        syn::visit::visit_item_use(self, node);
     }
 
-    fn visit_path(&mut self, node: &'ast syn::Path) {
+    fn path(&mut self, node: &syn::Path, at: &WalkCtx<'_>) {
         // `use` statements contain `UseTree` nodes, not `syn::Path`,
         // so this never double-reports an import already flagged above.
-        if let Some(path) = inline_path_to_string(node) {
-            let current_module = is_relative_path(&path)
-                .then(|| self.current_module())
-                .flatten();
-            let target_scopes = resolve_relative_target_scopes(
-                self.config,
-                self.ctx.crate_root(),
-                current_module.as_deref(),
-                &path,
-            );
+        let Some(target) = resolve_inline_target(self.config, self.ctx.crate_root(), node, at)
+        else {
+            return;
+        };
 
-            for (index, dep) in self.applicable.iter().enumerate() {
-                if !dep.check_inline() {
+        for (index, dep) in self.applicable.iter().enumerate() {
+            if !dep.check_inline() {
+                continue;
+            }
+            // Per rule: the `use` line has decided a dependency only for a
+            // rule that denies the scope it reached.
+            for target_scope in target.undecided(|scope| dep.is_denied(scope)) {
+                if !dep.is_denied(target_scope) {
                     continue;
                 }
-                for target_scope in &target_scopes {
-                    if !dep.is_denied(target_scope) {
-                        continue;
-                    }
-                    match self
-                        .scopes
-                        .decide(index, self.ctx, self.code, node.span(), None)
-                    {
-                        Decision::Suppressed => {}
-                        Decision::MissingReason(warning) => self.violations.push(*warning),
-                        Decision::Report => {
-                            let start = node.span().start();
-                            let location = Location::new(
-                                self.ctx.relative_path.clone(),
-                                start.line,
-                                start.column + 1,
-                            );
+                match self
+                    .scopes
+                    .decide(index, self.ctx, self.code, node.span(), None)
+                {
+                    Decision::Suppressed => {}
+                    Decision::MissingReason(warning) => self.violations.push(*warning),
+                    Decision::Report => {
+                        let start = node.span().start();
+                        let location = Location::new(
+                            self.ctx.relative_path.clone(),
+                            start.line,
+                            start.column + 1,
+                        );
 
-                            let mut violation = Violation::new(
-                                self.code,
-                                dep.display_name(),
-                                dep.severity(),
-                                location,
-                                format!(
-                                    "{}: `{}` (scope `{}` \u{2192} scope `{}`)",
-                                    dep.message(),
-                                    path,
-                                    dep.from_scope(),
-                                    target_scope,
-                                ),
-                            );
-                            if let Some(doc) = dep.doc_ref() {
-                                violation = violation.with_doc_ref(doc);
-                            }
-
-                            self.violations.push(violation);
+                        let mut violation = Violation::new(
+                            self.code,
+                            dep.display_name(),
+                            dep.severity(),
+                            location,
+                            format!(
+                                "{}: {} (scope `{}` \u{2192} scope `{}`)",
+                                dep.message(),
+                                shown(&target),
+                                dep.from_scope(),
+                                target_scope,
+                            ),
+                        );
+                        if let Some(doc) = dep.doc_ref() {
+                            violation = violation.with_doc_ref(doc);
                         }
+
+                        self.violations.push(violation);
                     }
                 }
             }
         }
-
-        syn::visit::visit_path(self, node);
     }
 }
 
@@ -1077,5 +1195,325 @@ mod tests {
 
         assert_eq!(violations.len(), 1, "{violations:#?}");
         assert_eq!(violations[0].rule, "domain-stays-pure");
+    }
+
+    // ── inline paths through the names a `use` binds ──
+
+    fn scope(name: &str, globs: &[&str]) -> Scope {
+        Scope::new(
+            ScopeName::new(name).unwrap(),
+            globs.iter().map(|g| GlobPattern::new(g).unwrap()).collect(),
+        )
+    }
+
+    /// A `domain` rule named `rule` that denies the scopes `to`.
+    fn deny(rule: &str, to: &[&str]) -> ScopeDep {
+        ScopeDep::new(
+            Some(rule.to_string()),
+            ScopeName::new("domain").unwrap(),
+            to.iter().map(|t| ScopeName::new(t).unwrap()).collect(),
+            "Domain must not depend on infra.".to_string(),
+            None,
+            Severity::Error,
+        )
+    }
+
+    fn check_with(scopes: Vec<Scope>, deps: Vec<ScopeDep>, code: &str) -> Vec<Violation> {
+        let config = Arc::new(DeclarativeConfig::new(scopes, vec![], vec![], deps).unwrap());
+        let rule = ScopeDepRule::new(config);
+        let ctx = make_ctx("src/domain/service.rs", code);
+        let ast = parse_file(code);
+        rule.check(&ctx, &ast)
+    }
+
+    /// `domain` files against one `infra` scope made of `infra_globs`.
+    fn check_infra(infra_globs: &[&str], code: &str) -> Vec<Violation> {
+        check_with(
+            vec![
+                scope("domain", &["src/domain/**"]),
+                scope("infra", infra_globs),
+            ],
+            vec![deny("no-domain-to-infra", &["infra"])],
+            code,
+        )
+    }
+
+    /// A scope narrower than the module the file imports: `use crate::infra;`
+    /// reaches no scope, `crate::infra::db::connect` does.
+    const NARROW: &[&str] = &["src/infra/db/**"];
+
+    const IMPORT_THEN_CALL: &str = "use crate::infra;\nfn f() { infra::db::connect(); }";
+
+    /// (a) The inline path is the only reference the scope rule can see: the
+    /// `use` line stops at `crate::infra`.
+    #[test]
+    fn inline_path_through_an_imported_module_reaches_a_narrower_scope() {
+        let violations = check_infra(NARROW, IMPORT_THEN_CALL);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 2);
+        assert_eq!(
+            violations[0].message,
+            "Domain must not depend on infra.: `infra::db::connect` \
+             (resolves to `crate::infra::db::connect`) \
+             (scope `domain` \u{2192} scope `infra`)"
+        );
+    }
+
+    /// (b)
+    #[test]
+    fn renamed_import_is_followed_for_scope_rules() {
+        let code = "use crate::infra as i;\nfn f() { i::db::connect(); }";
+        let violations = check_infra(NARROW, code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0]
+            .message
+            .contains("`i::db::connect` (resolves to `crate::infra::db::connect`)"));
+    }
+
+    /// (c) `{self}` binds the module name, which is what makes
+    /// `infra::db::connect` resolvable.
+    #[test]
+    fn self_in_a_group_is_followed_for_scope_rules() {
+        let code = "use crate::infra::{self};\nfn f() { infra::db::connect(); }";
+        let violations = check_infra(NARROW, code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0]
+            .message
+            .contains("(resolves to `crate::infra::db::connect`)"));
+    }
+
+    /// (d) When the `use` line already reaches the scope, it is the one report
+    /// and the name used after it adds none: the count does not change.
+    #[test]
+    fn use_line_that_reaches_the_scope_is_the_only_report() {
+        let violations = check_infra(&["src/infra/**"], IMPORT_THEN_CALL);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 1);
+        assert!(!violations[0].message.contains("resolves to"));
+    }
+
+    /// (e) A name the file declares itself is not an import.
+    #[test]
+    fn item_declared_in_the_file_hides_the_import() {
+        let code = "use crate::infra;\nfn f() {\n    mod infra { pub mod db { pub fn connect() {} } }\n    infra::db::connect();\n}";
+        assert!(check_infra(NARROW, code).is_empty());
+    }
+
+    /// (f) An import in a fn body binds until the body ends.
+    #[test]
+    fn use_inside_a_fn_body_binds_until_the_body_ends_for_scope_rules() {
+        let code =
+            "fn f() { use crate::infra; infra::db::connect(); }\nfn g() { infra::db::connect(); }";
+        let violations = check_infra(NARROW, code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 1);
+    }
+
+    /// (g)
+    #[test]
+    fn check_inline_false_does_not_follow_the_import_either() {
+        let config_deps = vec![deny("no-domain-to-infra", &["infra"]).with_check_inline(false)];
+        let violations = check_with(
+            vec![scope("domain", &["src/domain/**"]), scope("infra", NARROW)],
+            config_deps,
+            IMPORT_THEN_CALL,
+        );
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// (h) The binding is made in the inline `mod`, so its `super::` climbs
+    /// from there: three levels reach the crate root from
+    /// `crate::domain::service::wiring`, and two would not.
+    #[test]
+    fn super_in_an_import_is_rewritten_against_the_inline_mod() {
+        let code = "mod wiring {\n    use super::super::super::infra;\n    fn f() { infra::db::connect(); }\n}\n";
+        let violations = check_infra(NARROW, code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 3);
+        assert!(violations[0]
+            .message
+            .contains("(resolves to `crate::infra::db::connect`)"));
+    }
+
+    /// (j) An allow on the `use` line covers the places the name is used.
+    #[test]
+    fn allow_on_the_use_line_does_not_turn_red_where_the_name_is_used() {
+        let by_attribute = format!(
+            "#[arch_lint::allow(no_domain_to_infra, reason = \"wiring\")]\n{IMPORT_THEN_CALL}"
+        );
+        assert!(check_infra(&["src/infra/**"], &by_attribute).is_empty());
+
+        let by_comment = format!(
+            "// arch-lint: allow(no-domain-to-infra) reason=\"wiring\"\n{IMPORT_THEN_CALL}"
+        );
+        assert!(check_infra(&["src/infra/**"], &by_comment).is_empty());
+    }
+
+    /// (k) Two scopes that do not overlap (`*` of a glob matches `/`, so the
+    /// module file is named exactly): the `use` line reaches `infra` and an
+    /// allow suppresses it, the inline path reaches `infra-db` only. One rule
+    /// denies both, so the `use` line has decided for it.
+    #[test]
+    fn rule_that_denies_the_scope_the_use_line_reached_has_decided() {
+        let violations = check_with(
+            vec![
+                scope("domain", &["src/domain/**"]),
+                scope("infra", &["src/infra/mod.rs"]),
+                scope("infra-db", &["src/infra/db/**"]),
+            ],
+            vec![deny("no-domain-to-infra", &["infra", "infra-db"])],
+            &format!(
+                "// arch-lint: allow(no-domain-to-infra) reason=\"wiring\"\n{IMPORT_THEN_CALL}"
+            ),
+        );
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// (k2) The import is judged per rule: a rule that does not deny `infra`
+    /// has not decided anything on the `use` line.
+    #[test]
+    fn rule_that_does_not_deny_the_scope_the_use_line_reached_has_not_decided() {
+        let violations = check_with(
+            vec![
+                scope("domain", &["src/domain/**"]),
+                scope("infra", &["src/infra/mod.rs"]),
+                scope("infra-db", &["src/infra/db/**"]),
+            ],
+            vec![
+                deny("deny-infra", &["infra"]),
+                deny("deny-infra-db", &["infra-db"]),
+            ],
+            IMPORT_THEN_CALL,
+        );
+
+        assert_eq!(violations.len(), 2, "{violations:#?}");
+        let on_use_line: Vec<&str> = violations
+            .iter()
+            .filter(|v| v.location.line == 1)
+            .map(|v| v.rule.as_str())
+            .collect();
+        let on_inline_path: Vec<&str> = violations
+            .iter()
+            .filter(|v| v.location.line == 2)
+            .map(|v| v.rule.as_str())
+            .collect();
+        assert_eq!(on_use_line, ["deny-infra"]);
+        assert_eq!(on_inline_path, ["deny-infra-db"]);
+    }
+
+    /// (l) Limitation, pinned: `UseBindings` tracks the type namespace only
+    /// and the first import of a name stands, so `db` is the function module
+    /// of `app` here and the reference into `infra` is missed. Swapped, it is
+    /// found.
+    #[test]
+    fn first_import_of_a_name_wins_for_scope_rules() {
+        let check = |code: &str| {
+            check_with(
+                vec![
+                    scope("domain", &["src/domain/**"]),
+                    scope("infra", &["src/infra/db/pool/**"]),
+                    scope("app", &["src/app/**"]),
+                ],
+                vec![deny("no-domain-to-infra", &["infra"])],
+                code,
+            )
+        };
+
+        let app_first =
+            "use crate::app::db;\nuse crate::infra::db;\nfn f() { db::pool::connect(); }";
+        assert!(check(app_first).is_empty());
+
+        let infra_first =
+            "use crate::infra::db;\nuse crate::app::db;\nfn f() { db::pool::connect(); }";
+        assert_eq!(check(infra_first).len(), 1);
+    }
+
+    /// (m) `extern crate self` is the crate root, so a name bound in an inline
+    /// `mod` resolves from there and not from that `mod`. Bound at the top of
+    /// a file that is not the crate root, the name is not visible inside a
+    /// `mod` (lookup stops at a module), so nothing resolves. (In a crate root
+    /// Rust adds it to the extern prelude, which `UseBindings` does not
+    /// follow.)
+    #[test]
+    fn extern_crate_self_resolves_from_the_crate_root() {
+        let declared_in_the_mod = "mod wiring {\n    extern crate self as me;\n    fn f() { me::infra::db::connect(); }\n}\n";
+        let violations = check_domain(declared_in_the_mod);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0]
+            .message
+            .contains("`me::infra::db::connect` (resolves to `crate::infra::db::connect`)"));
+
+        let declared_at_the_top =
+            "extern crate self as me;\nmod wiring {\n    fn f() { me::infra::db::connect(); }\n}\n";
+        assert!(check_domain(declared_at_the_top).is_empty());
+    }
+
+    /// (n) Which items open an allow scope is unchanged by the shared walk:
+    /// `fn`, `impl` and `mod` do, a `trait` does not (see issue #32).
+    #[test]
+    fn allow_on_a_trait_does_not_open_a_scope_but_fn_impl_and_mod_do() {
+        let allow = "#[arch_lint::allow(deny_scope_dep, reason = \"wiring\")]";
+        let call = "crate::infra::db::connect();";
+
+        let on_fn = format!("{allow}\nfn f() {{ {call} }}");
+        assert!(check_domain(&on_fn).is_empty(), "{on_fn}");
+
+        let on_impl = format!("struct S;\n{allow}\nimpl S {{ fn f() {{ {call} }} }}");
+        assert!(check_domain(&on_impl).is_empty(), "{on_impl}");
+
+        let on_mod = format!("{allow}\nmod m {{ fn f() {{ {call} }} }}");
+        assert!(check_domain(&on_mod).is_empty(), "{on_mod}");
+
+        let on_trait = format!("{allow}\ntrait T {{ fn f() {{ {call} }} }}");
+        assert_eq!(check_domain(&on_trait).len(), 1, "{on_trait}");
+    }
+
+    /// (p) Limitation, pinned: `use a::{self};` is still the path `a::self`
+    /// as a `use` line, so a scope whose glob names the module file exactly is
+    /// not reached by it.
+    #[test]
+    fn group_self_use_line_does_not_reach_a_scope_naming_the_module_file() {
+        let violations = check_with(
+            vec![
+                scope("domain", &["src/domain/**"]),
+                scope("infra-mod", &["src/infra/mod.rs"]),
+            ],
+            vec![deny("no-domain-to-infra", &["infra-mod"])],
+            "use crate::infra::{self};",
+        );
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// (r) `Self` is bound to the self type of the `impl`, which is itself an
+    /// inline path: it is reported once, at the `impl`, and `Self::connect()`
+    /// inside adds nothing.
+    #[test]
+    fn self_of_an_impl_is_decided_by_the_impl_line() {
+        let code =
+            "use crate::infra;\nimpl infra::db::Pool {\n    fn f() { Self::connect(); }\n}\n";
+        let violations = check_infra(NARROW, code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 2);
+        assert!(violations[0].message.contains("`infra::db::Pool`"));
+    }
+
+    /// (r2) A one-segment self type is not an inline path, so the `use` line is
+    /// what decided it, and neither the `impl` line nor `Self::connect()`
+    /// reports.
+    #[test]
+    fn self_of_an_impl_with_a_one_segment_type_is_decided_by_the_use_line() {
+        let code = "use crate::infra::db::Pool;\nimpl Pool {\n    fn f() { Self::connect(); }\n}\n";
+        let violations = check_infra(NARROW, code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 1);
+        assert!(!violations[0].message.contains("resolves to"));
     }
 }

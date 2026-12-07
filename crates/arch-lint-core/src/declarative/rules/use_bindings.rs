@@ -17,8 +17,12 @@
 //! an import of the same name (the type namespace cannot hold both).
 //!
 //! What it resolves: `use` (a name, a rename, `self` in a group),
-//! `extern crate`, items of the type namespace (struct, enum, union, trait,
-//! type alias, `mod`), type parameters, and `Self` inside an `impl`.
+//! `extern crate` (`extern crate self as me;` binds `me` to `crate`), items of
+//! the type namespace (struct, enum, union, trait, type alias, `mod`), type
+//! parameters, and `Self` inside an `impl`.
+//!
+//! The walk that opens and closes the frames, and tracks the module they
+//! belong to, is `binding_walk`; this module only holds the frames.
 //!
 //! What it does not follow, so that a name which depends on any of these
 //! resolves to what is written, or to nothing:
@@ -259,10 +263,18 @@ fn collect_item(names: &mut HashMap<String, Binding>, item: &syn::Item) {
         }
         syn::Item::ExternCrate(e) => {
             let name = e.rename.as_ref().map_or(&e.ident, |(_, alias)| alias);
-            // restrict-use does not check an `extern crate` line, so
-            // nothing has decided on the crate yet.
+            // `extern crate self as me;` names the crate root of the crate it
+            // is in, which a path spells `crate`. Binding it to `self` would
+            // point at the module the line is written in.
+            let target = if e.ident == "self" {
+                "crate".to_string()
+            } else {
+                e.ident.to_string()
+            };
+            // No rule checks an `extern crate` line, so nothing has decided
+            // on the crate yet.
             names.entry(name.to_string()).or_insert(Binding::Import {
-                target: e.ident.to_string(),
+                target,
                 decided: None,
             });
         }

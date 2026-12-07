@@ -287,4 +287,71 @@ mod tests {
         assert_eq!(violations[0].rule, "clean-arch");
         assert!(violations[0].message.contains("missing required reason"));
     }
+
+    // ── inline paths through the names a `use` binds ──
+
+    /// Runs the rule over `src/infra/db.rs` with the layers `handler` (made of
+    /// `handler_glob`) above `infra`.
+    fn check_handler_above_infra(handler_glob: &str, code: &str) -> Vec<Violation> {
+        let scopes = vec![
+            Scope::new(
+                ScopeName::new("handler").unwrap(),
+                vec![GlobPattern::new(handler_glob).unwrap()],
+            ),
+            Scope::new(
+                ScopeName::new("infra").unwrap(),
+                vec![GlobPattern::new("src/infra/**").unwrap()],
+            ),
+        ];
+        let layering = Layering::new(
+            None,
+            vec![
+                ScopeName::new("handler").unwrap(),
+                ScopeName::new("infra").unwrap(),
+            ],
+            "Layers may only depend downward.".to_string(),
+            None,
+            Severity::Error,
+        )
+        .unwrap();
+        let config = Arc::new(
+            DeclarativeConfig::builder()
+                .scopes(scopes)
+                .layerings(vec![layering])
+                .build()
+                .unwrap(),
+        );
+        let rule = LayeringRule::new(config);
+        let ctx = make_ctx("src/infra/db.rs", code);
+        let ast = parse_file(code);
+        rule.check(&ctx, &ast)
+    }
+
+    const IMPORT_THEN_CALL: &str = "use crate::handler;\nfn f() { handler::api::route(); }";
+
+    /// (a) The scope is narrower than the module imported, so only the inline
+    /// path through the imported name reaches it.
+    #[test]
+    fn layering_follows_an_imported_module_to_a_narrower_layer() {
+        let violations = check_handler_above_infra("src/handler/api/**", IMPORT_THEN_CALL);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].code, LAYERING_CODE);
+        assert_eq!(violations[0].location.line, 2);
+        assert!(violations[0]
+            .message
+            .contains("`handler::api::route` (resolves to `crate::handler::api::route`)"));
+        assert!(violations[0].message.contains("scope `handler`"));
+    }
+
+    /// (d) When the `use` line already reaches the layer it is the one report,
+    /// and the name used after it adds none.
+    #[test]
+    fn layering_reports_the_use_line_only_when_it_reaches_the_layer() {
+        let violations = check_handler_above_infra("src/handler/**", IMPORT_THEN_CALL);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 1);
+        assert!(!violations[0].message.contains("resolves to"));
+    }
 }

@@ -1,0 +1,17 @@
+[[scopes]]
+name = "domain"
+paths = ["src/domain/**"]
+
+# Narrower than the module the domain files import: `use crate::infra;` names
+# a file outside this scope, so only the path through the imported name
+# (`infra::db::connect`) reaches it.
+[[scopes]]
+name = "infra-db"
+paths = ["src/infra/db/**"]
+
+[[deny-scope-dep]]
+name = "no-domain-to-infra-db"
+from = "domain"
+to = ["infra-db"]
+message = "Domain must not depend on the database layer."
+severity = "error"

@@ -1,0 +1,474 @@
+//! The walk of one file for the rules that read a path against the names the
+//! file binds: `restrict-use` (`ALD001`), the scope rules (`ALD003`,
+//! `ALD004`) and the scope graph collector.
+//!
+//! Two decisions are made here and nowhere else:
+//!
+//! - which syntax opens a frame of names (a module, a block, a generic
+//!   parameter list, an `impl`, ...), so that [`UseBindings`] answers the same
+//!   question for every rule at the same position;
+//! - which module the walk is in: the file's own module path plus the names of
+//!   the inline `mod` blocks entered, so that a `self::` / `super::` path is
+//!   rewritten against the module the frame of names belongs to.
+//!
+//! A rule implements [`PathSink`] and receives every `use` item and every path
+//! together with a [`WalkCtx`]. It never opens a frame or tracks a module
+//! itself, so two rules cannot disagree about either.
+//!
+//! Which item opens a suppression (`#[arch_lint::allow(..)]`) scope is not
+//! decided here. The walk only announces the items through
+//! [`PathSink::enter_item`] and [`PathSink::exit_item`], and each rule opens the
+//! scopes it always has.
+
+use syn::visit::Visit;
+
+use super::use_bindings::{Mark, UseBindings};
+
+/// An item the walk announces when it enters and leaves it.
+///
+/// These are the items a suppression scope can be opened by. The walk opens no
+/// scope for them: whether an item opens one is up to the sink.
+#[derive(Clone, Copy)]
+pub(crate) enum ItemScope<'a> {
+    /// A `mod`, with or without a body (`mod foo;` has none).
+    Mod(&'a syn::ItemMod),
+    /// A free `fn`.
+    Fn(&'a syn::ItemFn),
+    /// An `impl` block.
+    Impl(&'a syn::ItemImpl),
+    /// A `trait` definition.
+    Trait(&'a syn::ItemTrait),
+}
+
+/// The state of the walk at the position a callback is called for.
+pub(crate) struct WalkCtx<'w> {
+    bindings: &'w UseBindings,
+    module: Option<&'w [String]>,
+}
+
+impl<'w> WalkCtx<'w> {
+    /// The names bound at this position.
+    pub(crate) fn bindings(&self) -> &'w UseBindings {
+        self.bindings
+    }
+
+    /// The module at this position, relative to the crate root: the file's own
+    /// module path followed by the inline `mod` blocks entered. `None` when the
+    /// file has no crate-relative module path
+    /// ([`FileContext::crate_module`](crate::FileContext::crate_module)), in
+    /// which case `self::` / `super::` paths never resolve.
+    pub(crate) fn module(&self) -> Option<&'w [String]> {
+        self.module
+    }
+}
+
+/// What a rule receives from [`walk_file`].
+pub(crate) trait PathSink {
+    /// An item is entered. Called before the item's name frames are opened.
+    fn enter_item(&mut self, item: &ItemScope<'_>);
+
+    /// The item is left. Called after the item's name frames are closed, so
+    /// that enter and exit nest the way the item does.
+    fn exit_item(&mut self, item: &ItemScope<'_>);
+
+    /// A `use` item, before the walk descends into it.
+    fn use_item(&mut self, node: &syn::ItemUse, at: &WalkCtx<'_>);
+
+    /// A path outside a `use` item (an expression, a type, a bound, an
+    /// attribute). Paths nested in its generic arguments are visited
+    /// separately, after this call.
+    fn path(&mut self, node: &syn::Path, at: &WalkCtx<'_>);
+}
+
+/// Walks `ast` and calls `sink` for every item entered or left, `use` item and
+/// path, in the order `syn` visits them.
+///
+/// `file_module` is the module path of the file itself
+/// ([`FileContext::crate_module`](crate::FileContext::crate_module)).
+pub(crate) fn walk_file<S: PathSink>(
+    ast: &syn::File,
+    file_module: Option<&[String]>,
+    sink: &mut S,
+) {
+    let mut walk = BindingWalk {
+        sink,
+        bindings: UseBindings::default(),
+        module: file_module.map(<[String]>::to_vec),
+    };
+    walk.visit_file(ast);
+}
+
+/// The visitor behind [`walk_file`]: the frames of names and the module stack
+/// of one file, and the sink they are reported to.
+struct BindingWalk<'s, S> {
+    sink: &'s mut S,
+    bindings: UseBindings,
+    /// `None` when the file has no crate-relative module path.
+    module: Option<Vec<String>>,
+}
+
+impl<S: PathSink> BindingWalk<'_, S> {
+    /// Runs `body` inside the name frame that `frame` opens, announcing `item`
+    /// (when there is one) around it, and leaves both afterwards, so the two
+    /// cannot drift apart.
+    fn scoped(
+        &mut self,
+        item: Option<ItemScope<'_>>,
+        frame: impl FnOnce(&mut UseBindings) -> Mark,
+        body: impl FnOnce(&mut Self),
+    ) {
+        if let Some(item) = &item {
+            self.sink.enter_item(item);
+        }
+        let mark = frame(&mut self.bindings);
+        body(self);
+        self.bindings.exit(mark);
+        if let Some(item) = &item {
+            self.sink.exit_item(item);
+        }
+    }
+
+    /// Opens only the frame for the type parameters of `generics`.
+    fn with_generics(&mut self, generics: &syn::Generics, body: impl FnOnce(&mut Self)) {
+        self.scoped(None, |bindings| bindings.enter_generics(generics), body);
+    }
+
+    /// Opens the frame for the type parameters of a struct, enum, union or
+    /// trait, where `Self` is the item itself and not an enclosing `impl`.
+    fn with_own_self(&mut self, generics: &syn::Generics, body: impl FnOnce(&mut Self)) {
+        self.scoped(
+            None,
+            |bindings| {
+                let mark = bindings.enter_generics(generics);
+                bindings.hide_self();
+                mark
+            },
+            body,
+        );
+    }
+
+    fn push_module(&mut self, name: &syn::Ident) {
+        if let Some(module) = &mut self.module {
+            module.push(name.to_string());
+        }
+    }
+
+    fn pop_module(&mut self) {
+        if let Some(module) = &mut self.module {
+            module.pop();
+        }
+    }
+}
+
+impl<'ast, S: PathSink> Visit<'ast> for BindingWalk<'_, S> {
+    fn visit_file(&mut self, node: &'ast syn::File) {
+        self.scoped(
+            None,
+            |bindings| bindings.enter_module(&node.items),
+            |v| syn::visit::visit_file(v, node),
+        );
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        self.scoped(
+            Some(ItemScope::Mod(node)),
+            |bindings| match &node.content {
+                Some((_, items)) => bindings.enter_module(items),
+                // `mod foo;` has no body to scope: open nothing.
+                None => bindings.enter_block(&[]),
+            },
+            |v| {
+                // Only a `mod` with a body is a module the paths inside it
+                // are relative to; `mod foo;` is another file.
+                let inline = node.content.is_some();
+                if inline {
+                    v.push_module(&node.ident);
+                }
+                syn::visit::visit_item_mod(v, node);
+                if inline {
+                    v.pop_module();
+                }
+            },
+        );
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        self.scoped(
+            None,
+            |bindings| bindings.enter_block(&node.stmts),
+            |v| syn::visit::visit_block(v, node),
+        );
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.scoped(
+            Some(ItemScope::Fn(node)),
+            |bindings| bindings.enter_generics(&node.sig.generics),
+            |v| syn::visit::visit_item_fn(v, node),
+        );
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        self.scoped(
+            Some(ItemScope::Impl(node)),
+            |bindings| {
+                // `Self` is bound inside the generics, so a type parameter
+                // as the self type is seen; `exit` leaves both frames.
+                let mark = bindings.enter_generics(&node.generics);
+                bindings.enter_self(&node.self_ty);
+                mark
+            },
+            |v| syn::visit::visit_item_impl(v, node),
+        );
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        self.scoped(
+            Some(ItemScope::Trait(node)),
+            |bindings| {
+                let mark = bindings.enter_generics(&node.generics);
+                bindings.hide_self();
+                mark
+            },
+            |v| syn::visit::visit_item_trait(v, node),
+        );
+    }
+
+    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+        self.with_own_self(&node.generics, |v| syn::visit::visit_item_struct(v, node));
+    }
+
+    fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
+        self.with_own_self(&node.generics, |v| syn::visit::visit_item_enum(v, node));
+    }
+
+    fn visit_item_union(&mut self, node: &'ast syn::ItemUnion) {
+        self.with_own_self(&node.generics, |v| syn::visit::visit_item_union(v, node));
+    }
+
+    fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+        self.with_generics(&node.generics, |v| syn::visit::visit_item_type(v, node));
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        self.with_generics(&node.sig.generics, |v| {
+            syn::visit::visit_impl_item_fn(v, node);
+        });
+    }
+
+    fn visit_impl_item_type(&mut self, node: &'ast syn::ImplItemType) {
+        self.with_generics(&node.generics, |v| {
+            syn::visit::visit_impl_item_type(v, node);
+        });
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        self.with_generics(&node.sig.generics, |v| {
+            syn::visit::visit_trait_item_fn(v, node);
+        });
+    }
+
+    fn visit_trait_item_type(&mut self, node: &'ast syn::TraitItemType) {
+        self.with_generics(&node.generics, |v| {
+            syn::visit::visit_trait_item_type(v, node);
+        });
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        let at = WalkCtx {
+            bindings: &self.bindings,
+            module: self.module.as_deref(),
+        };
+        self.sink.use_item(node, &at);
+        syn::visit::visit_item_use(self, node);
+    }
+
+    fn visit_path(&mut self, node: &'ast syn::Path) {
+        // `use` items hold `UseTree`s, not `syn::Path`s, so a `use` is never
+        // announced here as well.
+        let at = WalkCtx {
+            bindings: &self.bindings,
+            module: self.module.as_deref(),
+        };
+        self.sink.path(node, &at);
+        syn::visit::visit_path(self, node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::render_path;
+    use super::super::test_support::parse_file;
+    use super::super::use_bindings::Resolution;
+    use super::*;
+
+    fn label(item: &ItemScope<'_>) -> String {
+        match item {
+            ItemScope::Mod(m) => format!("mod {}", m.ident),
+            ItemScope::Fn(f) => format!("fn {}", f.sig.ident),
+            ItemScope::Impl(_) => "impl".to_string(),
+            ItemScope::Trait(t) => format!("trait {}", t.ident),
+        }
+    }
+
+    fn module_label(at: &WalkCtx<'_>) -> String {
+        at.module()
+            .map_or_else(|| "-".to_string(), |m| m.join("::"))
+    }
+
+    /// Records every callback as one line.
+    #[derive(Default)]
+    struct Recorder {
+        events: Vec<String>,
+    }
+
+    impl PathSink for Recorder {
+        fn enter_item(&mut self, item: &ItemScope<'_>) {
+            self.events.push(format!("enter {}", label(item)));
+        }
+
+        fn exit_item(&mut self, item: &ItemScope<'_>) {
+            self.events.push(format!("exit {}", label(item)));
+        }
+
+        fn use_item(&mut self, _node: &syn::ItemUse, at: &WalkCtx<'_>) {
+            self.events.push(format!("use @{}", module_label(at)));
+        }
+
+        fn path(&mut self, node: &syn::Path, at: &WalkCtx<'_>) {
+            // One-segment paths (`u8`, `S`) are not what these tests are about.
+            if node.segments.len() > 1 {
+                self.events
+                    .push(format!("path {} @{}", render_path(node), module_label(at)));
+            }
+        }
+    }
+
+    fn walk(code: &str, file_module: Option<&[String]>) -> Vec<String> {
+        let ast = parse_file(code);
+        let mut recorder = Recorder::default();
+        walk_file(&ast, file_module, &mut recorder);
+        recorder.events
+    }
+
+    fn module(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[test]
+    fn items_are_announced_around_what_they_contain() {
+        let events = walk(
+            "mod m { fn f() { a::b(); } }\ntrait T { fn g() { c::d(); } }\nstruct S;\nimpl S { fn h() { e::f(); } }",
+            Some(&module(&["x"])),
+        );
+
+        assert_eq!(
+            events,
+            [
+                "enter mod m",
+                "enter fn f",
+                "path a::b @x::m",
+                "exit fn f",
+                "exit mod m",
+                "enter trait T",
+                "path c::d @x",
+                "exit trait T",
+                "enter impl",
+                "path e::f @x",
+                "exit impl",
+            ]
+        );
+    }
+
+    #[test]
+    fn module_grows_inside_an_inline_mod_and_shrinks_after_it() {
+        let events = walk(
+            "mod a { use p::q; mod b { fn f() { r::s(); } } }\nfn g() { t::u(); }",
+            Some(&module(&["x"])),
+        );
+        let seen: Vec<&str> = events
+            .iter()
+            .filter(|e| e.starts_with("use") || e.starts_with("path"))
+            .map(String::as_str)
+            .collect();
+
+        assert_eq!(seen, ["use @x::a", "path r::s @x::a::b", "path t::u @x"]);
+    }
+
+    #[test]
+    fn mod_without_a_body_is_announced_but_does_not_grow_the_module() {
+        let events = walk("mod foo;\nfn f() { a::b(); }", Some(&module(&["x"])));
+
+        assert_eq!(
+            events,
+            [
+                "enter mod foo",
+                "exit mod foo",
+                "enter fn f",
+                "path a::b @x",
+                "exit fn f"
+            ]
+        );
+    }
+
+    #[test]
+    fn module_stays_none_for_a_file_without_a_module_path() {
+        let events = walk("mod m { fn f() { a::b(); } }\nuse c::d;", None);
+        let seen: Vec<&str> = events
+            .iter()
+            .filter(|e| e.starts_with("use") || e.starts_with("path"))
+            .map(String::as_str)
+            .collect();
+
+        assert_eq!(seen, ["path a::b @-", "use @-"]);
+    }
+
+    #[test]
+    fn crate_root_file_module_is_empty_not_none() {
+        let events = walk("fn f() { a::b(); }", Some(&[]));
+        assert!(events.contains(&"path a::b @".to_string()), "{events:?}");
+    }
+
+    /// Resolves every multi-segment path against the bindings the walk holds.
+    #[derive(Default)]
+    struct Resolver {
+        found: Vec<Resolution>,
+    }
+
+    impl PathSink for Resolver {
+        fn enter_item(&mut self, _item: &ItemScope<'_>) {}
+
+        fn exit_item(&mut self, _item: &ItemScope<'_>) {}
+
+        fn use_item(&mut self, _node: &syn::ItemUse, _at: &WalkCtx<'_>) {}
+
+        fn path(&mut self, node: &syn::Path, at: &WalkCtx<'_>) {
+            if node.segments.len() > 1 {
+                self.found.push(at.bindings().resolve(node));
+            }
+        }
+    }
+
+    #[test]
+    fn bindings_follow_the_frames_the_walk_opens() {
+        // The import is seen in a fn, hidden by a type parameter, and not seen
+        // inside a nested module.
+        let ast = parse_file(
+            "use a::B;\nfn f() { B::c(); }\nfn g<B>() { B::c(); }\nmod m { fn h() { B::c(); } }",
+        );
+        let mut resolver = Resolver::default();
+        walk_file(&ast, Some(&[]), &mut resolver);
+
+        assert_eq!(
+            resolver.found,
+            [
+                Resolution::Imported {
+                    decided: Some("a::B".to_string()),
+                    full: "a::B::c".to_string(),
+                },
+                Resolution::Local,
+                Resolution::Unbound,
+            ]
+        );
+    }
+}

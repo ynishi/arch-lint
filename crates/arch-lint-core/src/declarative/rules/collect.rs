@@ -15,6 +15,25 @@
 //! every reference regardless of `check_inline` — rules built on the graph
 //! decide what to filter.
 //!
+//! An inline path is also resolved through the names the file's `use`
+//! declarations bind (`use crate::infra;` makes `infra::db::connect()` the
+//! path `crate::infra::db::connect`), by the same
+//! `scope_dep::resolve_inline_target` `ALD003` uses. The site records the path
+//! as written. The names that are not followed are the ones `UseBindings` does
+//! not follow (glob imports, re-exports, type aliases, macros).
+//!
+//! A name the `use` line itself already recorded a site for adds none where it
+//! is used. A graph site carries no rule, so an `allow` on the `use` line
+//! cannot be carried to the places the name is used, and adding a site there
+//! would make that allow stop working. So with scopes `infra = src/infra/mod.rs`
+//! and `infra-db = src/infra/db/**`, a `domain` file with `use crate::infra;`
+//! and `infra::db::connect()` gives `domain → infra` (the `use`) and no
+//! `domain → infra-db`. The per-file rules decide this per rule, so they do
+//! report it. The `use` line has recorded a site for a scope when the file has
+//! a scope the graph admits an edge from to it
+//! (`ScopeEdgeCollector::sources_for`). A `use` of the file's only scope, or of
+//! no scope, records nothing, so the name is resolved where it is used.
+//!
 //! `allow` directives are still recorded, not acted on, and the collector is
 //! rule-agnostic about it: every `// arch-lint: allow(...)` comment on a
 //! site's line (or the comment-only line above it) and every
@@ -34,10 +53,10 @@
 //! error-severity rule) apart.
 
 use syn::spanned::Spanned;
-use syn::visit::Visit;
 
-use super::scope_dep::{is_relative_path, module_at, resolve_relative_target_scopes};
-use super::{expand_use_tree, inline_path_to_string};
+use super::binding_walk::{walk_file, ItemScope, PathSink, WalkCtx};
+use super::expand_use_tree;
+use super::scope_dep::{resolve_inline_target, resolve_relative_target_scopes};
 use crate::context::FileContext;
 use crate::declarative::graph::{DirectiveSource, EdgeKind, EdgeSite, ScopeGraph};
 use crate::declarative::model::{DeclarativeConfig, ScopeName};
@@ -51,8 +70,6 @@ pub(crate) struct ScopeEdgeCollector<'a> {
     config: &'a DeclarativeConfig,
     file_scopes: Vec<&'a ScopeName>,
     graph: &'a mut ScopeGraph,
-    /// Names of the inline `mod` blocks currently being visited.
-    mod_stack: Vec<String>,
     /// `#[arch_lint::allow(...)]` directives of every enclosing `mod` (with a
     /// body) / `fn` / `impl` / `trait`, outermost first; one entry per
     /// enclosing scope (possibly empty). Flattened onto a site's own
@@ -80,18 +97,24 @@ impl<'a> ScopeEdgeCollector<'a> {
             config,
             file_scopes,
             graph,
-            mod_stack: Vec::new(),
             scope_directives: Vec::new(),
         };
-        collector.visit_file(ast);
+        walk_file(ast, ctx.crate_module(), &mut collector);
     }
 
-    /// The module path at the visitor's current position: the file's own
-    /// module path ([`FileContext::crate_module`]), plus the inline `mod`
-    /// blocks currently entered. `None` when the file itself has no
-    /// crate-relative module path.
-    fn current_module(&self) -> Option<Vec<String>> {
-        module_at(self.ctx, &self.mod_stack)
+    /// The scopes a site for a reference *to* `to` is recorded *from*: the
+    /// scopes of this file that the graph admits an edge to `to` from
+    /// ([`ScopeGraph::admits`]). A file can belong to several scopes, so this
+    /// is not the same as `to` not being one of them.
+    ///
+    /// This is the one place that says from where a site is recorded: both
+    /// [`ScopeEdgeCollector::record`] and the question whether a `use` line
+    /// already recorded a site for a scope are answered by it.
+    fn sources_for<'s>(&'s self, to: &'s ScopeName) -> impl Iterator<Item = &'a ScopeName> + 's {
+        self.file_scopes
+            .iter()
+            .copied()
+            .filter(move |from| ScopeGraph::admits(from, to))
     }
 
     /// Pushes one enclosing scope's `#[arch_lint::allow(...)]` directives
@@ -139,37 +162,27 @@ impl<'a> ScopeEdgeCollector<'a> {
         directives
     }
 
+    /// Records one site per (source scope, target scope) pair for a reference
+    /// written as `path` that reaches `targets`.
     fn record(
         &mut self,
+        targets: &[&ScopeName],
         path: &str,
         span: proc_macro2::Span,
         kind: EdgeKind,
         attrs: Option<&[syn::Attribute]>,
     ) {
-        // Only `self::`/`super::` paths need the current module; a
-        // `crate::`/bare/external path never pays for computing it.
-        let current_module = is_relative_path(path)
-            .then(|| self.current_module())
-            .flatten();
-        let targets = resolve_relative_target_scopes(
-            self.config,
-            self.ctx.crate_root(),
-            current_module.as_deref(),
-            path,
-        );
         if targets.is_empty() {
             return;
         }
 
         let directives = self.site_directives(span, attrs);
 
-        for from in &self.file_scopes {
-            for to in &targets {
-                // `add_edge` drops `from == to`; the check here only avoids
-                // building a site for it.
-                if from == to {
-                    continue;
-                }
+        for &to in targets {
+            // Collected first: `sources_for` borrows `self`, and `add_edge`
+            // below needs `self.graph` mutably.
+            let sources: Vec<&ScopeName> = self.sources_for(to).collect();
+            for from in sources {
                 let mut site = EdgeSite::new(
                     Location::from_span(self.ctx.relative_path.clone(), span),
                     kind,
@@ -178,7 +191,7 @@ impl<'a> ScopeEdgeCollector<'a> {
                 for (source, directive) in &directives {
                     site = site.with_allow_directive(*source, directive.clone());
                 }
-                self.graph.add_edge((*from).clone(), (*to).clone(), site);
+                self.graph.add_edge(from.clone(), to.clone(), site);
             }
         }
     }
@@ -204,57 +217,68 @@ fn comment_directives_at(content: &str, line: usize) -> Vec<AllowDirective> {
     directives_for_line(content, line)
 }
 
-impl<'ast> Visit<'ast> for ScopeEdgeCollector<'_> {
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let pushed_mod = node.content.is_some();
-        if pushed_mod {
-            self.mod_stack.push(node.ident.to_string());
-            self.push_scope(&node.attrs);
+/// The attributes of an item that opens an `allow` scope for the graph, or
+/// `None` when it opens none: every `mod` with a body, `fn`, `impl` and
+/// `trait`. A `mod foo;` has no body for a directive to cover.
+fn scope_attrs<'a>(item: &ItemScope<'a>) -> Option<&'a [syn::Attribute]> {
+    match *item {
+        ItemScope::Mod(node) if node.content.is_none() => None,
+        ItemScope::Mod(node) => Some(node.attrs.as_slice()),
+        ItemScope::Fn(node) => Some(node.attrs.as_slice()),
+        ItemScope::Impl(node) => Some(node.attrs.as_slice()),
+        ItemScope::Trait(node) => Some(node.attrs.as_slice()),
+    }
+}
+
+impl PathSink for ScopeEdgeCollector<'_> {
+    fn enter_item(&mut self, item: &ItemScope<'_>) {
+        if let Some(attrs) = scope_attrs(item) {
+            self.push_scope(attrs);
         }
-        syn::visit::visit_item_mod(self, node);
-        if pushed_mod {
-            self.mod_stack.pop();
+    }
+
+    fn exit_item(&mut self, item: &ItemScope<'_>) {
+        if scope_attrs(item).is_some() {
             self.pop_scope();
         }
     }
 
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.push_scope(&node.attrs);
-        syn::visit::visit_item_fn(self, node);
-        self.pop_scope();
-    }
-
-    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        self.push_scope(&node.attrs);
-        syn::visit::visit_item_impl(self, node);
-        self.pop_scope();
-    }
-
-    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
-        self.push_scope(&node.attrs);
-        syn::visit::visit_item_trait(self, node);
-        self.pop_scope();
-    }
-
-    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+    fn use_item(&mut self, node: &syn::ItemUse, at: &WalkCtx<'_>) {
         for use_item in expand_use_tree(&node.tree, "") {
+            let targets = resolve_relative_target_scopes(
+                self.config,
+                self.ctx.crate_root(),
+                at.module(),
+                &use_item.path,
+            );
             self.record(
+                &targets,
                 &use_item.path,
                 use_item.span,
                 EdgeKind::Use,
                 Some(&node.attrs),
             );
         }
-        syn::visit::visit_item_use(self, node);
     }
 
-    fn visit_path(&mut self, node: &'ast syn::Path) {
+    fn path(&mut self, node: &syn::Path, at: &WalkCtx<'_>) {
         // `use` items hold `UseTree`s, not `syn::Path`, so a `use` is never
         // recorded twice here.
-        if let Some(path) = inline_path_to_string(node) {
-            self.record(&path, node.span(), EdgeKind::Inline, None);
-        }
-        syn::visit::visit_path(self, node);
+        let Some(target) = resolve_inline_target(self.config, self.ctx.crate_root(), node, at)
+        else {
+            return;
+        };
+        // The `use` line has settled a name when it recorded a site for a
+        // scope it reached; the graph has no rule to carry an allow on it to
+        // where the name is used, so nothing more is recorded for that name.
+        let targets = target.undecided(|scope| self.sources_for(scope).next().is_some());
+        self.record(
+            targets,
+            target.written(),
+            node.span(),
+            EdgeKind::Inline,
+            None,
+        );
     }
 }
 
@@ -643,5 +667,172 @@ mod tests {
             .map(|s| s.allow_directive("acyclic").is_some())
             .collect();
         assert_eq!(suppressed, [true, false], "{sites:#?}");
+    }
+
+    // ── inline paths through the names a `use` binds ──
+
+    fn scope(scope_name: &str, globs: &[&str]) -> Scope {
+        Scope::new(
+            name(scope_name),
+            globs.iter().map(|g| GlobPattern::new(g).unwrap()).collect(),
+        )
+    }
+
+    fn collect_in(scopes: Vec<Scope>, path: &str, code: &str) -> ScopeGraph {
+        let config = DeclarativeConfig::new(scopes, vec![], vec![], vec![]).expect("valid config");
+        let ctx = make_ctx(path, code);
+        let ast = parse_file(code);
+        let mut graph = ScopeGraph::new();
+        ScopeEdgeCollector::collect(&config, &ctx, &ast, &mut graph);
+        graph
+    }
+
+    /// `infra-db` is narrower than the module `infra` that files import.
+    fn narrow_scopes() -> Vec<Scope> {
+        vec![
+            scope("domain", &["src/domain/**"]),
+            scope("infra-db", &["src/infra/db/**"]),
+        ]
+    }
+
+    const IMPORT_THEN_CALL: &str = "use crate::infra;\nfn f() { infra::db::connect(); }";
+
+    /// (a) The `use` line reaches no scope, so the inline path is the only
+    /// reference the graph can see.
+    #[test]
+    fn inline_path_through_an_imported_module_records_a_site_for_a_narrower_scope() {
+        let graph = collect_in(narrow_scopes(), "src/domain/service.rs", IMPORT_THEN_CALL);
+
+        let sites = graph.sites(&name("domain"), &name("infra-db"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Inline);
+        assert_eq!(sites[0].path, "infra::db::connect", "the path as written");
+        assert_eq!(sites[0].location.line, 2);
+    }
+
+    /// (d) When the `use` line reaches a scope and records a site for it, the
+    /// name used after it adds none.
+    #[test]
+    fn use_line_that_recorded_a_site_leaves_the_name_alone_where_it_is_used() {
+        let graph = collect("src/domain/service.rs", IMPORT_THEN_CALL);
+
+        let sites = graph.sites(&name("domain"), &name("infra"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Use);
+        assert_eq!(graph.edge_count(), 1);
+    }
+
+    /// (k) The `use` line recorded a site for `infra`, so the inline path into
+    /// `infra-db` records none, although `infra-db` is a different scope.
+    #[test]
+    fn use_line_site_also_covers_a_different_scope_reached_through_the_name() {
+        let scopes = vec![
+            scope("domain", &["src/domain/**"]),
+            scope("infra", &["src/infra/mod.rs"]),
+            scope("infra-db", &["src/infra/db/**"]),
+        ];
+        let graph = collect_in(scopes, "src/domain/service.rs", IMPORT_THEN_CALL);
+
+        assert_eq!(graph.sites(&name("domain"), &name("infra")).len(), 1);
+        assert!(
+            graph.sites(&name("domain"), &name("infra-db")).is_empty(),
+            "{graph:#?}"
+        );
+    }
+
+    /// (o) A file importing a module of its own scope: the `use` line records
+    /// nothing (an edge to its own scope is not one), so it has decided
+    /// nothing and the inline path into `infra-db` is recorded.
+    #[test]
+    fn import_of_the_files_own_scope_does_not_hide_the_inline_path() {
+        let scopes = vec![
+            scope("infra", &["src/infra/*.rs"]),
+            scope("infra-db", &["src/infra/db/**"]),
+        ];
+        let graph = collect_in(scopes, "src/infra/cache.rs", IMPORT_THEN_CALL);
+
+        let sites = graph.sites(&name("infra"), &name("infra-db"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Inline);
+        assert_eq!(graph.edge_count(), 1, "{graph:#?}");
+    }
+
+    /// (q) A file that belongs to two scopes (`app` and `infra`) imports a
+    /// module that is `app`. The `use` line records `infra → app`, because
+    /// `infra` is a scope of the file that is not `app`; so the name is
+    /// settled and nothing is added where it is used, for any pair.
+    #[test]
+    fn file_in_two_scopes_records_the_use_line_site_only() {
+        let scopes = vec![
+            scope("app", &["src/**"]),
+            scope("infra", &["src/infra/*.rs"]),
+            scope("infra-db", &["src/infra/db/**"]),
+        ];
+        let graph = collect_in(scopes, "src/infra/cache.rs", IMPORT_THEN_CALL);
+
+        let use_sites = graph.sites(&name("infra"), &name("app"));
+        assert_eq!(use_sites.len(), 1, "{graph:#?}");
+        assert_eq!(use_sites[0].kind, EdgeKind::Use);
+        assert!(graph.sites(&name("infra"), &name("infra-db")).is_empty());
+        assert!(graph.sites(&name("app"), &name("infra-db")).is_empty());
+        assert!(graph.sites(&name("app"), &name("infra")).is_empty());
+        assert_eq!(graph.edge_count(), 1, "{graph:#?}");
+    }
+
+    /// (r) `Self` is bound to the self type of the `impl`, which is itself an
+    /// inline path: one site, at the `impl`; `Self::connect()` adds none.
+    #[test]
+    fn self_of_an_impl_adds_no_site_beyond_the_impl_line() {
+        let code =
+            "use crate::infra;\nimpl infra::db::Pool {\n    fn f() { Self::connect(); }\n}\n";
+        let graph = collect_in(narrow_scopes(), "src/domain/service.rs", code);
+
+        let sites = graph.sites(&name("domain"), &name("infra-db"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Inline);
+        assert_eq!(sites[0].path, "infra::db::Pool");
+        assert_eq!(sites[0].location.line, 2);
+    }
+
+    /// (r2) A one-segment self type is not an inline path: the `use` line is
+    /// the one site, and neither the `impl` line nor `Self::connect()` adds
+    /// any.
+    #[test]
+    fn self_of_an_impl_with_a_one_segment_type_adds_no_site_beyond_the_use_line() {
+        let code = "use crate::infra::db::Pool;\nimpl Pool {\n    fn f() { Self::connect(); }\n}\n";
+        let graph = collect_in(narrow_scopes(), "src/domain/service.rs", code);
+
+        let sites = graph.sites(&name("domain"), &name("infra-db"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Use);
+        assert_eq!(sites[0].location.line, 1);
+    }
+
+    /// (n3) An allow on a `trait` is recorded on the sites inside it as a
+    /// `Scope` directive, as it always was (the per-file rules differ; see
+    /// issue #32).
+    #[test]
+    fn allow_on_a_trait_is_recorded_as_a_scope_directive() {
+        let code = "#[arch_lint::allow(acyclic, reason = \"x\")]\ntrait T { fn f() { crate::infra::db::connect(); } }\n";
+        let graph = collect("src/domain/service.rs", code);
+
+        let sites = graph.sites(&name("domain"), &name("infra"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        let (source, directive) = sites[0].allow_directive("acyclic").expect("recorded");
+        assert_eq!(source, DirectiveSource::Scope);
+        assert_eq!(directive.reason.as_deref(), Some("x"));
+    }
+
+    /// (n4) A `mod foo;` has no body, so an allow on it covers nothing that
+    /// follows it.
+    #[test]
+    fn allow_on_a_bodyless_mod_does_not_reach_the_following_site() {
+        let code =
+            "#[arch_lint::allow(acyclic, reason = \"x\")]\nmod foo;\nuse crate::infra::db::Pool;\n";
+        let graph = collect("src/domain/service.rs", code);
+
+        let sites = graph.sites(&name("domain"), &name("infra"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert!(sites[0].allow_directive("acyclic").is_none(), "{sites:#?}");
     }
 }

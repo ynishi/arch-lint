@@ -7,7 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The scope rules (`[[deny-scope-dep]]` ALD003, `[[layering]]` ALD004) and
+  the scope graph (ALD009-ALD011, `arch-lint graph`) now follow the names a
+  `use` binds, so `use crate::infra;` followed by `infra::db::connect()` is
+  the path `crate::infra::db::connect`.** Inline paths were resolved only as
+  written, so a scope narrower than the imported module
+  (`paths = ["src/infra/db/**"]`) was never reached. A rule now also reports an
+  inline path whose `use` line did not reach a scope that rule denies, and the
+  graph records a site for a name whose `use` line recorded none (on an edge
+  that may already exist, which can turn an edge that was fully allowed into
+  one that is not). The path through the name is never reported where the `use`
+  line has already decided the dependency, so existing reports and `allow`
+  directives keep working. See `docs/declarative-rules.md` for what is not
+  followed.
+
 ### Fixed
+
+- **`extern crate self as me;` now binds `me` to the crate root, so `me::x` is
+  `crate::x` for `[[restrict-use]]` (ALD001).** It was `self::x`, which a
+  `deny` pattern such as `crate::infra::*` did not match. Such a path can now
+  be reported, with `resolves to` showing the `crate::` path.
 
 - **`[[restrict-use]]` (ALD001) now resolves the names a `use` binds, so
   `use uuid::Uuid;` followed by `Uuid::new_v7()` matches a deny of

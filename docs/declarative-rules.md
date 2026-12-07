@@ -71,6 +71,9 @@ What follows from that, and what is not followed:
   of the outer scope without being noticed; suppress such a report with an
   allow.
 
+`[[deny-scope-dep]]` and `[[layering]]` follow the names a `use` binds for
+inline paths as well; see [Names bound by `use`](#names-bound-by-use).
+
 `[[restrict-use]]` accepts an `except` list — a path that matches it is never
 reported, even when it matches `deny`. `[[scopes]]` accepts an `exclude` list —
 a file matching it is not part of the scope even when it matches `paths`, and
@@ -364,6 +367,65 @@ Limitations:
   sources are not) is not seen: its files are attributed to the enclosing
   package. A manifest that cannot be parsed is skipped the same way, with a
   warning.
+
+### Names bound by `use`
+
+An inline path is resolved as written first. When that reaches no scope, and
+its first segment is a name a `use` of the file binds, the path through the
+name is tried: with `use crate::infra;` in scope, `infra::db::connect()` is the
+path `crate::infra::db::connect`. This is what the same lookup does for
+`[[restrict-use]]` (see above); a rename (`use crate::infra as i;`), `self` in a
+group (`use crate::infra::{self};`) and `Self` in an `impl` are followed too.
+A scope narrower than the module that is imported (`paths = ["src/infra/db/**"]`
+and `use crate::infra;`) is the case that needs it: the `use` line names a file
+outside the scope, and only the path through the name reaches it. A report for
+such a path shows both, `` `infra::db::connect` (resolves to
+`crate::infra::db::connect`) ``, and the graph site keeps the path as written.
+
+The path through the name is considered only when the `use` line has not
+already decided that dependency, so the same dependency is not reported twice
+and an allow on the `use` line is not undone where the name is used:
+
+- `[[deny-scope-dep]]` and `[[layering]]` decide it per rule. If the `use` line
+  reaches a scope that the rule denies, the `use` line is the report (or the
+  suppression) and the places the name is used add none. A rule that does not
+  deny the scope the `use` line reaches has not decided anything, so it reports
+  the path through the name if that reaches a scope it denies.
+- The graph (`[[acyclic]]`, `[[independent]]`, `[[allow-dep]]`,
+  `arch-lint graph`) records no site for a name whose `use` line already
+  recorded one, whichever scope the path through the name reaches, because a
+  graph site belongs to no rule and so cannot carry the allow of the `use` line
+  to the places the name is used. With `infra = ["src/infra/mod.rs"]` and
+  `infra-db = ["src/infra/db/**"]`, a `domain` file with `use crate::infra;`
+  and `infra::db::connect()` gives the edge `domain → infra` and none to
+  `infra-db`; the per-file rules still report the reference to `infra-db`. A
+  `use` line that reaches no scope, or only the scope the file itself belongs
+  to, records nothing, so the path through the name is recorded.
+
+What is not followed:
+
+- Everything `[[restrict-use]]` does not resolve: glob imports, `pub use`
+  re-exports, type aliases, qualified self types, method call syntax and the
+  inside of macros.
+- Only the type namespace is tracked, and of two imports of one name the first
+  stands. With `use crate::app::db;` (a function) before
+  `use crate::infra::db;` (a module), `db::pool::connect()` resolves to
+  `crate::app::db::pool::connect` and a reference into an infra scope is
+  missed. Whether a `use` leaf is a function or a module cannot be told from
+  the syntax.
+- `use crate::infra::{self};` as a `use` line is still the path
+  `crate::infra::self`, so a scope that names the module file exactly
+  (`paths = ["src/infra/mod.rs"]`) is not reached by that line. The inline
+  paths through the name it binds are.
+- A name bound to another crate (`use app_infra as infra;`) reaches no scope,
+  as before; resolving across crates is not done.
+- A path that starts with a module the file itself declares (`mod db;`
+  followed by `db::connect()`) is a name of the file, not an import, and is
+  not followed. Write `self::db::connect()` to have it checked.
+- `extern crate self as me;` in a crate root makes `me` visible in every
+  module of the crate; only the module that declares it is followed.
+- An `#[arch_lint::allow(..)]` on a `trait` suppresses the graph's sites inside
+  it but not the per-file rules' reports, as before.
 
 ## Real-World Example: Review Feedback to Rule
 

@@ -4,15 +4,15 @@
 use std::sync::Arc;
 
 use syn::spanned::Spanned;
-use syn::visit::Visit;
 
 use crate::context::FileContext;
 use crate::declarative::model::{DeclarativeConfig, RestrictUse};
 use crate::rule::Rule;
 use crate::types::{Location, Violation};
 
+use super::binding_walk::{walk_file, ItemScope, PathSink, WalkCtx};
 use super::suppress::ScopeMark;
-use super::use_bindings::{Mark, Resolution, UseBindings};
+use super::use_bindings::Resolution;
 use super::{expand_use_tree, inline_path_to_string, Decision, Suppressions};
 
 const RESTRICT_USE_NAME: &str = "restrict-use";
@@ -99,160 +99,43 @@ impl Rule for RestrictUseRule {
             ctx,
             applicable,
             scopes,
-            bindings: UseBindings::default(),
+            marks: Vec::new(),
             violations: Vec::new(),
         };
-        visitor.visit_file(ast);
+        walk_file(ast, ctx.crate_module(), &mut visitor);
         visitor.violations
     }
 }
-
-/// Opens a suppression scope for the attributes of the node being entered.
-type EnterScope = fn(&mut Suppressions, &[syn::Attribute]) -> ScopeMark;
 
 struct RestrictUseVisitor<'a> {
     ctx: &'a FileContext<'a>,
     applicable: Vec<&'a RestrictUse>,
     scopes: Suppressions,
-    bindings: UseBindings,
+    /// One entry per item the walk is inside: the suppression scope it opened,
+    /// if it opens one.
+    marks: Vec<Option<ScopeMark>>,
     violations: Vec<Violation>,
 }
 
-impl RestrictUseVisitor<'_> {
-    /// Runs `body` inside the suppression scope (when there is one) and the
-    /// name-binding frame that `frame` opens, and leaves both afterwards, so
-    /// the two stacks cannot drift apart.
-    fn scoped(
-        &mut self,
-        suppress: Option<(&[syn::Attribute], EnterScope)>,
-        frame: impl FnOnce(&mut UseBindings) -> Mark,
-        body: impl FnOnce(&mut Self),
-    ) {
-        let scope_mark = suppress.map(|(attrs, enter)| enter(&mut self.scopes, attrs));
-        let frame_mark = frame(&mut self.bindings);
-        body(self);
-        self.bindings.exit(frame_mark);
-        if let Some(mark) = scope_mark {
+impl PathSink for RestrictUseVisitor<'_> {
+    fn enter_item(&mut self, item: &ItemScope<'_>) {
+        let mark = match item {
+            ItemScope::Mod(node) => Some(self.scopes.enter_item_mod(&node.attrs)),
+            ItemScope::Fn(node) => Some(self.scopes.enter_item_fn(&node.attrs)),
+            ItemScope::Impl(node) => Some(self.scopes.enter_block(&node.attrs)),
+            // An allow on a trait has never opened a scope for this rule.
+            ItemScope::Trait(_) => None,
+        };
+        self.marks.push(mark);
+    }
+
+    fn exit_item(&mut self, _item: &ItemScope<'_>) {
+        if let Some(Some(mark)) = self.marks.pop() {
             self.scopes.exit(mark);
         }
     }
 
-    /// Opens only the frame for the type parameters of `generics`.
-    fn with_generics(&mut self, generics: &syn::Generics, body: impl FnOnce(&mut Self)) {
-        self.scoped(None, |bindings| bindings.enter_generics(generics), body);
-    }
-
-    /// Opens the frame for the type parameters of a struct, enum, union or
-    /// trait, where `Self` is the item itself and not an enclosing `impl`.
-    fn with_own_self(&mut self, generics: &syn::Generics, body: impl FnOnce(&mut Self)) {
-        self.scoped(
-            None,
-            |bindings| {
-                let mark = bindings.enter_generics(generics);
-                bindings.hide_self();
-                mark
-            },
-            body,
-        );
-    }
-}
-
-impl<'ast> Visit<'ast> for RestrictUseVisitor<'_> {
-    fn visit_file(&mut self, node: &'ast syn::File) {
-        self.scoped(
-            None,
-            |bindings| bindings.enter_module(&node.items),
-            |v| syn::visit::visit_file(v, node),
-        );
-    }
-
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        self.scoped(
-            Some((&node.attrs, Suppressions::enter_item_mod)),
-            |bindings| match &node.content {
-                Some((_, items)) => bindings.enter_module(items),
-                // `mod foo;` has no body to scope: open nothing.
-                None => bindings.enter_block(&[]),
-            },
-            |v| syn::visit::visit_item_mod(v, node),
-        );
-    }
-
-    fn visit_block(&mut self, node: &'ast syn::Block) {
-        self.scoped(
-            None,
-            |bindings| bindings.enter_block(&node.stmts),
-            |v| syn::visit::visit_block(v, node),
-        );
-    }
-
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.scoped(
-            Some((&node.attrs, Suppressions::enter_item_fn)),
-            |bindings| bindings.enter_generics(&node.sig.generics),
-            |v| syn::visit::visit_item_fn(v, node),
-        );
-    }
-
-    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        self.scoped(
-            Some((&node.attrs, Suppressions::enter_block)),
-            |bindings| {
-                // `Self` is bound inside the generics, so a type parameter
-                // as the self type is seen; `exit` leaves both frames.
-                let mark = bindings.enter_generics(&node.generics);
-                bindings.enter_self(&node.self_ty);
-                mark
-            },
-            |v| syn::visit::visit_item_impl(v, node),
-        );
-    }
-
-    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
-        self.with_own_self(&node.generics, |v| syn::visit::visit_item_trait(v, node));
-    }
-
-    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
-        self.with_own_self(&node.generics, |v| syn::visit::visit_item_struct(v, node));
-    }
-
-    fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
-        self.with_own_self(&node.generics, |v| syn::visit::visit_item_enum(v, node));
-    }
-
-    fn visit_item_union(&mut self, node: &'ast syn::ItemUnion) {
-        self.with_own_self(&node.generics, |v| syn::visit::visit_item_union(v, node));
-    }
-
-    fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
-        self.with_generics(&node.generics, |v| syn::visit::visit_item_type(v, node));
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        self.with_generics(&node.sig.generics, |v| {
-            syn::visit::visit_impl_item_fn(v, node);
-        });
-    }
-
-    fn visit_impl_item_type(&mut self, node: &'ast syn::ImplItemType) {
-        self.with_generics(&node.generics, |v| {
-            syn::visit::visit_impl_item_type(v, node);
-        });
-    }
-
-    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
-        self.with_generics(&node.sig.generics, |v| {
-            syn::visit::visit_trait_item_fn(v, node);
-        });
-    }
-
-    fn visit_trait_item_type(&mut self, node: &'ast syn::TraitItemType) {
-        self.with_generics(&node.generics, |v| {
-            syn::visit::visit_trait_item_type(v, node);
-        });
-    }
-
-    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+    fn use_item(&mut self, node: &syn::ItemUse, _at: &WalkCtx<'_>) {
         let resolved = expand_use_tree(&node.tree, "");
 
         for use_item in &resolved {
@@ -293,11 +176,9 @@ impl<'ast> Visit<'ast> for RestrictUseVisitor<'_> {
                 }
             }
         }
-
-        syn::visit::visit_item_use(self, node);
     }
 
-    fn visit_path(&mut self, node: &'ast syn::Path) {
+    fn path(&mut self, node: &syn::Path, at: &WalkCtx<'_>) {
         // `use` statements contain `UseTree` nodes, not `syn::Path`,
         // so this never double-reports an import already flagged above.
         if let Some(spelled) = inline_path_to_string(node) {
@@ -315,7 +196,7 @@ impl<'ast> Visit<'ast> for RestrictUseVisitor<'_> {
                 let shown = if rule.is_denied(&spelled) {
                     format!("`{spelled}`")
                 } else if let Some((_, full)) = imported
-                    .get_or_insert_with(|| match self.bindings.resolve(node) {
+                    .get_or_insert_with(|| match at.bindings().resolve(node) {
                         Resolution::Imported { decided, full } => Some((decided, full)),
                         Resolution::Local | Resolution::Unbound => None,
                     })
@@ -359,8 +240,6 @@ impl<'ast> Visit<'ast> for RestrictUseVisitor<'_> {
                 }
             }
         }
-
-        syn::visit::visit_path(self, node);
     }
 }
 
@@ -1066,5 +945,45 @@ mod tests {
         assert!(rule
             .check(&make_ctx("src/domain/tests/service_test.rs", code), &ast)
             .is_empty());
+    }
+
+    // ── suppression scopes and `extern crate self` over the shared walk ──
+
+    /// An allow on a trait has never opened a suppression scope for this
+    /// rule, while the same allow on a `fn`, `impl` or `mod` does. Pinned here
+    /// so that moving the walk out of this file leaves it as it was; it is a
+    /// known gap shared by every declarative rule.
+    #[test]
+    fn allow_on_a_trait_does_not_open_a_scope_but_fn_impl_and_mod_do() {
+        let allow = "#[arch_lint::allow(restrict_use, reason = \"legacy\")]";
+        let call = "let _ = sqlx::query(\"SELECT 1\");";
+
+        let on_trait = format!("{allow}\ntrait T {{ fn f() {{ {call} }} }}");
+        assert_eq!(check_domain(&on_trait).len(), 1, "{on_trait}");
+
+        let on_fn = format!("{allow}\nfn f() {{ {call} }}");
+        assert!(check_domain(&on_fn).is_empty(), "{on_fn}");
+
+        let on_impl = format!("struct S;\n{allow}\nimpl S {{ fn f() {{ {call} }} }}");
+        assert!(check_domain(&on_impl).is_empty(), "{on_impl}");
+
+        let on_mod = format!("{allow}\nmod m {{ fn f() {{ {call} }} }}");
+        assert!(check_domain(&on_mod).is_empty(), "{on_mod}");
+    }
+
+    #[test]
+    fn extern_crate_self_binds_the_crate_root() {
+        // `self` in `extern crate self as me;` is the crate root, so `me::x`
+        // is `crate::x`, not a path relative to the module the line is in.
+        let code = "extern crate self as me;\nfn f() { let _ = me::infra::db::connect(); }";
+        let violations = check_names(&["crate::infra::**"], &[], code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(
+            violations[0]
+                .message
+                .contains("`me::infra::db::connect` (resolves to `crate::infra::db::connect`)"),
+            "{violations:#?}"
+        );
     }
 }
