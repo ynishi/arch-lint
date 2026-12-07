@@ -202,6 +202,35 @@ mod tests {
     }
 
     #[test]
+    fn suppress_attribute_on_enclosing_trait() {
+        let rule = require_attr_rule(VisibilityFilter::Pub, vec![ItemKind::Fn]);
+        let allowed = crate::test_utils::check_rule(
+            &rule,
+            "#[arch_lint::allow(require_attr, reason = \"hot path\")]\npub trait T {\n    fn handler();\n}",
+        );
+        assert!(allowed.is_empty(), "{allowed:#?}");
+
+        let plain = crate::test_utils::check_rule(&rule, "pub trait T {\n    fn handler();\n}");
+        assert_eq!(plain.len(), 1, "{plain:#?}");
+        assert_eq!(plain[0].code, REQUIRE_ATTR_CODE);
+    }
+
+    #[test]
+    fn trait_scope_does_not_reach_a_following_sibling() {
+        let rule = require_attr_rule(VisibilityFilter::Pub, vec![ItemKind::Fn]);
+        let violations = crate::test_utils::check_rule(
+            &rule,
+            "#[arch_lint::allow(require_attr, reason = \"hot path\")]\npub trait T {\n    fn handler();\n}\npub fn handler2() {}",
+        );
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(
+            violations[0].message.contains("handler2"),
+            "{violations:#?}"
+        );
+    }
+
+    #[test]
     fn suppress_comment_by_kind_user_and_code_names() {
         let rule = require_attr_rule(VisibilityFilter::Pub, vec![ItemKind::Fn]);
         for name in ["require-attr", "instrument-handlers", "ALD006"] {

@@ -10,7 +10,8 @@ use crate::declarative::model::{DeclarativeConfig, RestrictUse};
 use crate::rule::Rule;
 use crate::types::{Location, Violation};
 
-use super::binding_walk::{walk_file, ItemScope, PathSink, WalkCtx};
+use super::allow_scope::ItemScope;
+use super::binding_walk::{walk_file, PathSink, WalkCtx};
 use super::suppress::ScopeMark;
 use super::use_bindings::Resolution;
 use super::{expand_use_tree, inline_path_to_string, Decision, Suppressions};
@@ -111,26 +112,19 @@ struct RestrictUseVisitor<'a> {
     ctx: &'a FileContext<'a>,
     applicable: Vec<&'a RestrictUse>,
     scopes: Suppressions,
-    /// One entry per item the walk is inside: the suppression scope it opened,
-    /// if it opens one.
-    marks: Vec<Option<ScopeMark>>,
+    /// One entry per item the walk is inside: the suppression scope it opened.
+    marks: Vec<ScopeMark>,
     violations: Vec<Violation>,
 }
 
 impl PathSink for RestrictUseVisitor<'_> {
     fn enter_item(&mut self, item: &ItemScope<'_>) {
-        let mark = match item {
-            ItemScope::Mod(node) => Some(self.scopes.enter_item_mod(&node.attrs)),
-            ItemScope::Fn(node) => Some(self.scopes.enter_item_fn(&node.attrs)),
-            ItemScope::Impl(node) => Some(self.scopes.enter_block(&node.attrs)),
-            // An allow on a trait has never opened a scope for this rule.
-            ItemScope::Trait(_) => None,
-        };
+        let mark = self.scopes.enter(item);
         self.marks.push(mark);
     }
 
     fn exit_item(&mut self, _item: &ItemScope<'_>) {
-        if let Some(Some(mark)) = self.marks.pop() {
+        if let Some(mark) = self.marks.pop() {
             self.scopes.exit(mark);
         }
     }
@@ -514,6 +508,16 @@ mod tests {
     }
 
     #[test]
+    fn suppress_attribute_on_enclosing_trait() {
+        let body = "trait T {\n    fn f(&self) {\n        use sqlx::Pool;\n        let _ = sqlx::query(\"SELECT 1\");\n    }\n}";
+        let allowed =
+            format!("#[arch_lint::allow(no_sqlx_in_domain, reason = \"legacy\")]\n{body}");
+        assert!(check_domain(&allowed).is_empty(), "{allowed}");
+
+        assert_eq!(check_domain(body).len(), 2, "{body}");
+    }
+
+    #[test]
     fn suppress_inline_comment_on_previous_line() {
         let code = "// arch-lint: allow(no-sqlx-in-domain) reason=\"legacy\"\nuse sqlx::Pool;";
         assert!(check_domain(code).is_empty());
@@ -648,6 +652,25 @@ mod tests {
 
         assert_eq!(violations.len(), 1, "{violations:#?}");
         assert!(violations[0].message.contains("sqlx::Executor"));
+    }
+
+    #[test]
+    fn trait_scope_does_not_reach_a_following_sibling() {
+        let code = "#[arch_lint::allow(no_sqlx_in_domain, reason = \"legacy\")]\ntrait T {\n    fn f() { let _ = sqlx::query(\"x\"); }\n}\nfn g() { let _ = sqlx::query(\"x\"); }";
+        let violations = check_domain(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 5);
+    }
+
+    #[test]
+    fn bodyless_mod_scope_does_not_reach_a_following_use() {
+        let code =
+            "#[arch_lint::allow(no_sqlx_in_domain, reason = \"legacy\")]\nmod foo;\nuse sqlx::Pool;";
+        let violations = check_domain(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 3);
     }
 
     #[test]
@@ -949,17 +972,16 @@ mod tests {
 
     // ── suppression scopes and `extern crate self` over the shared walk ──
 
-    /// An allow on a trait has never opened a suppression scope for this
-    /// rule, while the same allow on a `fn`, `impl` or `mod` does. Pinned here
-    /// so that moving the walk out of this file leaves it as it was; it is a
-    /// known gap shared by every declarative rule.
+    /// An allow on a `trait`, `fn`, `impl` or `mod` opens a suppression scope
+    /// for this rule: which items do is decided once, by `ItemScope::of`, for
+    /// every declarative rule.
     #[test]
-    fn allow_on_a_trait_does_not_open_a_scope_but_fn_impl_and_mod_do() {
+    fn allow_on_a_trait_opens_a_scope_like_fn_impl_and_mod() {
         let allow = "#[arch_lint::allow(restrict_use, reason = \"legacy\")]";
         let call = "let _ = sqlx::query(\"SELECT 1\");";
 
         let on_trait = format!("{allow}\ntrait T {{ fn f() {{ {call} }} }}");
-        assert_eq!(check_domain(&on_trait).len(), 1, "{on_trait}");
+        assert!(check_domain(&on_trait).is_empty(), "{on_trait}");
 
         let on_fn = format!("{allow}\nfn f() {{ {call} }}");
         assert!(check_domain(&on_fn).is_empty(), "{on_fn}");

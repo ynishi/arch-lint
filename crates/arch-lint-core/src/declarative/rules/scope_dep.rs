@@ -10,7 +10,8 @@ use crate::declarative::model::{DeclarativeConfig, ScopeDep, ScopeName};
 use crate::rule::Rule;
 use crate::types::{Location, Violation};
 
-use super::binding_walk::{walk_file, ItemScope, PathSink, WalkCtx};
+use super::allow_scope::ItemScope;
+use super::binding_walk::{walk_file, PathSink, WalkCtx};
 use super::suppress::ScopeMark;
 use super::use_bindings::Resolution;
 use super::{expand_use_tree, inline_path_to_string, Decision, Suppressions};
@@ -138,9 +139,8 @@ pub(super) struct ScopeDepVisitor<'a> {
     /// order.
     pub(super) scopes: Suppressions,
     pub(super) violations: Vec<Violation>,
-    /// One entry per item the walk is inside: the suppression scope it opened,
-    /// if it opens one.
-    marks: Vec<Option<ScopeMark>>,
+    /// One entry per item the walk is inside: the suppression scope it opened.
+    marks: Vec<ScopeMark>,
 }
 
 impl<'a> ScopeDepVisitor<'a> {
@@ -440,18 +440,12 @@ fn shown(target: &InlineTarget<'_>) -> String {
 
 impl PathSink for ScopeDepVisitor<'_> {
     fn enter_item(&mut self, item: &ItemScope<'_>) {
-        let mark = match item {
-            ItemScope::Mod(node) => Some(self.scopes.enter_item_mod(&node.attrs)),
-            ItemScope::Fn(node) => Some(self.scopes.enter_item_fn(&node.attrs)),
-            ItemScope::Impl(node) => Some(self.scopes.enter_block(&node.attrs)),
-            // An allow on a trait has never opened a scope for this rule.
-            ItemScope::Trait(_) => None,
-        };
+        let mark = self.scopes.enter(item);
         self.marks.push(mark);
     }
 
     fn exit_item(&mut self, _item: &ItemScope<'_>) {
-        if let Some(Some(mark)) = self.marks.pop() {
+        if let Some(mark) = self.marks.pop() {
             self.scopes.exit(mark);
         }
     }
@@ -1454,10 +1448,10 @@ mod tests {
         assert!(check_domain(declared_at_the_top).is_empty());
     }
 
-    /// (n) Which items open an allow scope is unchanged by the shared walk:
-    /// `fn`, `impl` and `mod` do, a `trait` does not (see issue #32).
+    /// (n) Which items open an allow scope is decided once, by
+    /// `ItemScope::of`: `fn`, `impl`, `mod` and `trait` all do.
     #[test]
-    fn allow_on_a_trait_does_not_open_a_scope_but_fn_impl_and_mod_do() {
+    fn allow_on_a_trait_opens_a_scope_like_fn_impl_and_mod() {
         let allow = "#[arch_lint::allow(deny_scope_dep, reason = \"wiring\")]";
         let call = "crate::infra::db::connect();";
 
@@ -1471,7 +1465,56 @@ mod tests {
         assert!(check_domain(&on_mod).is_empty(), "{on_mod}");
 
         let on_trait = format!("{allow}\ntrait T {{ fn f() {{ {call} }} }}");
-        assert_eq!(check_domain(&on_trait).len(), 1, "{on_trait}");
+        assert!(check_domain(&on_trait).is_empty(), "{on_trait}");
+    }
+
+    const DEFAULT_METHOD_TRAIT: &str =
+        "pub trait Sync {\n    fn run(&self) {\n        crate::infra::db::connect();\n    }\n}";
+
+    /// Issue #32: an allow on a `trait` covers the paths in its default methods.
+    #[test]
+    fn trait_allow_suppresses_a_path_in_a_default_method() {
+        let allowed = format!(
+            "#[arch_lint::allow(deny_scope_dep, reason = \"wiring\")]\n{DEFAULT_METHOD_TRAIT}"
+        );
+        assert!(check_domain(&allowed).is_empty(), "{allowed}");
+
+        let violations = check_domain(DEFAULT_METHOD_TRAIT);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].code, SCOPE_DEP_CODE);
+    }
+
+    #[test]
+    fn allow_naming_another_rule_on_a_trait_does_not_suppress() {
+        let code =
+            format!("#[arch_lint::allow(naming, reason = \"wiring\")]\n{DEFAULT_METHOD_TRAIT}");
+        let violations = check_domain(&code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].code, SCOPE_DEP_CODE);
+    }
+
+    #[test]
+    fn trait_scope_does_not_reach_a_following_sibling() {
+        let code = "#[arch_lint::allow(deny_scope_dep, reason = \"wiring\")]\ntrait T {\n    fn f() { crate::infra::db::connect(); }\n}\nfn g() { crate::infra::db::connect(); }";
+        let violations = check_domain(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 5);
+    }
+
+    /// A `mod foo;` covers only its own attributes: the path in an attribute of
+    /// the declaration is suppressed by the allow on the declaration, so
+    /// treating every `mod` alike never makes a per-file rule stricter here.
+    #[test]
+    fn allow_on_a_bodyless_mod_covers_a_path_in_its_own_attributes() {
+        let attribute = "#[crate::infra::db::marker]\nmod foo;";
+        let allowed =
+            format!("#[arch_lint::allow(deny_scope_dep, reason = \"wiring\")]\n{attribute}");
+        assert!(check_domain(&allowed).is_empty(), "{allowed}");
+
+        let violations = check_domain(attribute);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
     }
 
     /// (p) Limitation, pinned: `use a::{self};` is still the path `a::self`

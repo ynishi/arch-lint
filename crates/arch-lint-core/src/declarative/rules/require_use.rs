@@ -10,6 +10,7 @@ use crate::declarative::model::{DeclarativeConfig, RequireUse};
 use crate::rule::Rule;
 use crate::types::{Location, Severity, Violation};
 
+use super::allow_scope::ItemScope;
 use super::{expand_use_tree, Decision, Suppressions};
 
 const REQUIRE_USE_NAME: &str = "require-use";
@@ -90,21 +91,15 @@ struct RequireUseVisitor<'a> {
 }
 
 impl<'ast> Visit<'ast> for RequireUseVisitor<'_> {
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let mark = self.scopes.enter_item_mod(&node.attrs);
-        syn::visit::visit_item_mod(self, node);
-        self.scopes.exit(mark);
-    }
-
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        let mark = self.scopes.enter_item_fn(&node.attrs);
-        syn::visit::visit_item_fn(self, node);
-        self.scopes.exit(mark);
-    }
-
-    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        let mark = self.scopes.enter_block(&node.attrs);
-        syn::visit::visit_item_impl(self, node);
+    /// Every item passes through here, so the scope of the ones `ItemScope::of`
+    /// answers for is opened and left in one place.
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        let Some(scope) = ItemScope::of(node) else {
+            syn::visit::visit_item(self, node);
+            return;
+        };
+        let mark = self.scopes.enter(&scope);
+        syn::visit::visit_item(self, node);
         self.scopes.exit(mark);
     }
 
@@ -300,6 +295,26 @@ mod tests {
         let code =
             "#[arch_lint::allow(ALD002, reason = \"bridge\")]\nfn bridge() {\n    use log::info;\n}";
         assert!(check_src(code).is_empty());
+    }
+
+    #[test]
+    fn suppress_attribute_on_enclosing_trait() {
+        let body = "trait T {\n    fn f() {\n        use log::info;\n    }\n}";
+        let allowed = format!("#[arch_lint::allow(require_use, reason = \"bridge\")]\n{body}");
+        assert!(check_src(&allowed).is_empty(), "{allowed}");
+
+        let violations = check_src(body);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].code, REQUIRE_USE_CODE);
+    }
+
+    #[test]
+    fn trait_scope_does_not_reach_a_following_sibling() {
+        let code = "#[arch_lint::allow(require_use, reason = \"bridge\")]\ntrait T {\n    fn f() {\n        use log::info;\n    }\n}\nfn g() {\n    use log::info;\n}";
+        let violations = check_src(code);
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 8);
     }
 
     #[test]
