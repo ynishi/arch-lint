@@ -29,8 +29,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  doc-pins:
+    name: docs pin the workspace version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # crates/arch-lint-cli/tests/doc_pins.rs (issue #31): a release tag
+      # whose docs still pin an older tag gets no draft release. Also runs on
+      # the workflow_dispatch dry run: the check compares Cargo.toml with the
+      # docs and needs no tag.
+      - run: cargo test -p arch-lint-cli --locked --test doc_pins
+
   create-release:
     name: create draft release
+    needs: doc-pins
     runs-on: ubuntu-latest
     # Only a real tag push creates anything; workflow_dispatch has no tag to
     # attach a release to and must not fabricate one (see module header).
@@ -88,11 +102,11 @@ jobs:
 
   upload:
     name: upload (${{ matrix.target }})
-    needs: create-release
+    needs: [doc-pins, create-release]
     # Runs on a real tag push (after create-release succeeds) and on every
     # workflow_dispatch dry run (where create-release is skipped, not
-    # failed/cancelled); does not run if create-release itself failed, e.g.
-    # the version check above.
+    # failed/cancelled); does not run if doc-pins or create-release itself
+    # failed, e.g. the version check above.
     if: ${{ !cancelled() && !failure() }}
     runs-on: ${{ matrix.os }}
     strategy:
