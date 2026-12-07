@@ -30,7 +30,8 @@
 mod analyzer;
 mod config;
 mod context;
-mod crate_roots;
+mod manifest;
+mod packages;
 mod required_crate;
 mod rule;
 mod types;

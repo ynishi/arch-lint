@@ -2,10 +2,11 @@
 
 use crate::config::{Config, RuleConfig};
 use crate::context::{FileContext, ProjectContext};
-use crate::crate_roots::{manifest_declares_package, CrateRoots};
 use crate::declarative::graph::ScopeGraph;
 use crate::declarative::model::DeclarativeConfig;
 use crate::declarative::rules::ScopeEdgeCollector;
+use crate::manifest;
+use crate::packages::{NoteLevel, Packages};
 use crate::rule::{ProjectRule, ProjectRuleBox, Rule, RuleBox};
 use crate::types::{LintResult, Violation};
 
@@ -327,14 +328,14 @@ impl Analyzer {
         let mut result = LintResult::new();
         let files = self.discover_files()?;
         let cargo_files = self.discover_cargo_files()?;
-        let roots = self.crate_roots(&cargo_files);
+        let packages = self.packages(&cargo_files);
 
         info!("Found {} files to analyze", files.len());
 
         // Run per-file rules; the scope graph is collected on the same pass.
         let mut graph = self.empty_graph();
         for file_path in &files {
-            match self.analyze_file(file_path, &roots, &mut graph) {
+            match self.analyze_file(file_path, &packages, &mut graph) {
                 Ok(violations) => {
                     result.violations.extend(violations);
                     result.files_checked += 1;
@@ -401,11 +402,11 @@ impl Analyzer {
             return Ok(graph);
         };
 
-        let roots = self.crate_roots(&self.discover_cargo_files()?);
+        let packages = self.packages(&self.discover_cargo_files()?);
         for path in &self.discover_files()? {
             match Self::read_and_parse(path) {
                 Ok((content, ast)) => {
-                    let ctx = FileContext::new(path, &content, &self.root).with_crate_roots(&roots);
+                    let ctx = FileContext::new(path, &content, &self.root).with_packages(&packages);
                     ScopeEdgeCollector::collect(declarative, &ctx, &ast, &mut graph);
                 }
                 Err(AnalyzerError::Parse { path, message }) => {
@@ -439,33 +440,47 @@ impl Analyzer {
         Ok((content, ast))
     }
 
-    /// Finds the packages among `cargo_files`: the manifests that have a
-    /// `[package]` table, each as its root-relative directory.
+    /// Reads the manifests among `cargo_files` and links them into the
+    /// packages of the project (see [`Packages::link`]).
     ///
-    /// A virtual manifest (`[workspace]` only) is not a package. A manifest
-    /// that cannot be read or parsed is skipped with a warning, and its files
-    /// fall back to the enclosing package (or the analyzer root), as they do
-    /// when the manifest is excluded from discovery.
-    fn crate_roots(&self, cargo_files: &[PathBuf]) -> CrateRoots {
-        let mut dirs = Vec::new();
-        for manifest in cargo_files {
-            let content = match std::fs::read_to_string(manifest) {
+    /// A manifest that cannot be read or parsed is skipped with a warning, and
+    /// its files fall back to the enclosing package (or the analyzer root), as
+    /// they do when the manifest is excluded from discovery. What the linking
+    /// notices is logged at the level the note says.
+    fn packages(&self, cargo_files: &[PathBuf]) -> Packages {
+        let mut manifests = Vec::new();
+        for manifest_path in cargo_files {
+            let content = match std::fs::read_to_string(manifest_path) {
                 Ok(content) => content,
                 Err(e) => {
-                    warn!("Failed to read {}: {}", manifest.display(), e);
+                    warn!("Failed to read {}: {}", manifest_path.display(), e);
                     continue;
                 }
             };
-            match manifest_declares_package(&content) {
-                Ok(true) => {
-                    let dir = manifest.parent().unwrap_or(manifest);
-                    dirs.push(self.relative_to_root(dir).to_path_buf());
+            match manifest::parse(&content) {
+                Ok(facts) => {
+                    if facts.package.is_none() {
+                        debug!("Not a package manifest: {}", manifest_path.display());
+                    }
+                    let dir = manifest_path.parent().unwrap_or(manifest_path);
+                    manifests.push((self.relative_to_root(dir).to_path_buf(), facts));
                 }
-                Ok(false) => debug!("Not a package manifest: {}", manifest.display()),
-                Err(e) => warn!("Failed to parse {}: {}", manifest.display(), e),
+                Err(e) => warn!("Failed to parse {}: {}", manifest_path.display(), e),
             }
         }
-        CrateRoots::new(dirs)
+
+        let linked = Packages::link(&manifests);
+        for note in &linked.notes {
+            match note.level() {
+                NoteLevel::Warn => {
+                    warn!("{note}");
+                }
+                NoteLevel::Debug => {
+                    debug!("{note}");
+                }
+            }
+        }
+        linked.packages
     }
 
     /// Analyzes a single file and returns violations, recording its
@@ -473,13 +488,13 @@ impl Analyzer {
     fn analyze_file(
         &self,
         path: &Path,
-        roots: &CrateRoots,
+        packages: &Packages,
         graph: &mut ScopeGraph,
     ) -> Result<Vec<Violation>, AnalyzerError> {
         debug!("Analyzing: {}", path.display());
 
         let (content, ast) = Self::read_and_parse(path)?;
-        let ctx = FileContext::new(path, &content, &self.root).with_crate_roots(roots);
+        let ctx = FileContext::new(path, &content, &self.root).with_packages(packages);
 
         if let Some(declarative) = &self.declarative {
             ScopeEdgeCollector::collect(declarative, &ctx, &ast, graph);

@@ -10,10 +10,13 @@
 //! relative to the file's module, inline `mod` blocks included, exactly as
 //! `ScopeDepVisitor` does), resolved against the `src/x/y.rs` and
 //! `src/x/y/mod.rs` candidates of the package the file belongs to
-//! ([`FileContext::crate_root`]). Bare paths, cross-crate paths and
-//! `pub use` re-exports are not followed. Unlike `ALD003`, the graph records
-//! every reference regardless of `check_inline` — rules built on the graph
-//! decide what to filter.
+//! ([`FileContext::crate_root`]). A path that starts with the name another
+//! package under the root has for the referencing package
+//! (`use app_infra::db::Pool;`) is resolved against that package's `src/` the
+//! same way. Bare paths of the package's own modules, packages outside the
+//! root and `pub use` re-exports are not followed. Unlike `ALD003`, the graph
+//! records every reference regardless of `check_inline` — rules built on the
+//! graph decide what to filter.
 //!
 //! An inline path is also resolved through the names the file's `use`
 //! declarations bind (`use crate::infra;` makes `infra::db::connect()` the
@@ -21,7 +24,9 @@
 //! `scope_dep::resolve_inline_target` `ALD003` uses. The site records the path
 //! as written. The names that are not followed are the ones `UseBindings` does
 //! not follow (glob imports other than `use super::*;` at the top of a module,
-//! re-exports, type aliases, macros).
+//! re-exports, type aliases, macros); a glob of the crate's own modules and an
+//! item macro also keep a path from being taken to start with another package
+//! (see `UseBindings`).
 //!
 //! A name the `use` line itself already recorded a site for adds none where it
 //! is used. A graph site carries no rule, so an `allow` on the `use` line
@@ -58,10 +63,11 @@ use syn::spanned::Spanned;
 use super::allow_scope::ItemScope;
 use super::binding_walk::{walk_file, PathSink, WalkCtx};
 use super::expand_use_tree;
-use super::scope_dep::{resolve_inline_target, resolve_relative_target_scopes};
+use super::scope_dep::{resolve_inline_target, resolve_relative_target_scopes, use_target};
 use crate::context::FileContext;
 use crate::declarative::graph::{DirectiveSource, EdgeKind, EdgeSite, ScopeGraph};
 use crate::declarative::model::{DeclarativeConfig, ScopeName};
+use crate::packages::PathOrigin;
 use crate::types::Location;
 use crate::utils::allowance::{directives_for_line, AllowDirective};
 use crate::utils::attributes::parse_arch_lint_allow_attr;
@@ -69,6 +75,8 @@ use crate::utils::attributes::parse_arch_lint_allow_attr;
 /// Visitor that records scope-crossing references of one file.
 pub(crate) struct ScopeEdgeCollector<'a> {
     ctx: &'a FileContext<'a>,
+    /// Where the paths of the file start from (`ctx.path_origin()`, made once).
+    origin: PathOrigin<'a>,
     config: &'a DeclarativeConfig,
     file_scopes: Vec<&'a ScopeName>,
     graph: &'a mut ScopeGraph,
@@ -97,6 +105,7 @@ impl<'a> ScopeEdgeCollector<'a> {
 
         let mut collector = Self {
             ctx,
+            origin: ctx.path_origin(),
             config,
             file_scopes,
             graph,
@@ -233,9 +242,9 @@ impl PathSink for ScopeEdgeCollector<'_> {
         for use_item in expand_use_tree(&node.tree, "") {
             let targets = resolve_relative_target_scopes(
                 self.config,
-                self.ctx.crate_root(),
+                self.origin,
                 at.module(),
-                &use_item.path,
+                use_target(node, &use_item, at),
             );
             self.record(
                 &targets,
@@ -250,8 +259,7 @@ impl PathSink for ScopeEdgeCollector<'_> {
     fn path(&mut self, node: &syn::Path, at: &WalkCtx<'_>) {
         // `use` items hold `UseTree`s, not `syn::Path`, so a `use` is never
         // recorded twice here.
-        let Some(target) = resolve_inline_target(self.config, self.ctx.crate_root(), node, at)
-        else {
+        let Some(target) = resolve_inline_target(self.config, self.origin, node, at) else {
             return;
         };
         // The `use` line has settled a name when it recorded a site for a
@@ -270,7 +278,9 @@ impl PathSink for ScopeEdgeCollector<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{make_ctx, parse_file};
+    use super::super::test_support::{
+        app_packages, make_ctx, make_ctx_in, parse_file, INFRA_DEPENDENCY,
+    };
     use super::*;
     use crate::declarative::model::{GlobPattern, Scope};
 
@@ -916,5 +926,79 @@ mod tests {
         assert_eq!(source, DirectiveSource::Scope);
         assert_eq!(directive.reason.as_deref(), Some("x"));
         assert!(sites[1].allow_directive("acyclic").is_none(), "{sites:#?}");
+    }
+
+    // ── references to other packages of the project ──
+
+    /// The graph of `code` in a file of `app-domain`, which depends on
+    /// `app-infra`; `domain` is all of `app-domain` and `infra` all of
+    /// `app-infra`'s `src/`.
+    fn collect_dependent(code: &str) -> ScopeGraph {
+        let config = DeclarativeConfig::new(
+            vec![
+                scope("domain", &["crates/app-domain/**"]),
+                scope("infra", &["crates/app-infra/src/**"]),
+            ],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .expect("valid config");
+        let packages = app_packages(INFRA_DEPENDENCY);
+        let path = "crates/app-domain/src/service.rs";
+        let ctx = make_ctx_in(&packages, path, code);
+        let ast = parse_file(code);
+        let mut graph = ScopeGraph::new();
+        ScopeEdgeCollector::collect(&config, &ctx, &ast, &mut graph);
+        graph
+    }
+
+    #[test]
+    fn use_of_another_package_records_a_use_site() {
+        let graph = collect_dependent("use app_infra::db::Pool;");
+
+        let sites = graph.sites(&name("domain"), &name("infra"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Use);
+        assert_eq!(sites[0].path, "app_infra::db::Pool");
+    }
+
+    #[test]
+    fn inline_path_of_another_package_records_an_inline_site() {
+        let graph = collect_dependent("fn f() { app_infra::db::connect(); }");
+
+        let sites = graph.sites(&name("domain"), &name("infra"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Inline);
+        assert_eq!(sites[0].path, "app_infra::db::connect");
+    }
+
+    /// The `use` line recorded the site; the name used after it adds
+    /// none.
+    #[test]
+    fn name_a_use_binds_to_another_package_adds_no_second_site() {
+        let graph = collect_dependent("use app_infra::db;\nfn f() { db::connect(); }");
+
+        let sites = graph.sites(&name("domain"), &name("infra"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].kind, EdgeKind::Use);
+    }
+
+    /// A name of the file, a glob of its own modules, a glob of a module of
+    /// the file, and a `mod` under a `cfg` all hide the package.
+    #[test]
+    fn what_hides_the_package_records_no_site() {
+        for code in [
+            "#[cfg(unix)]\nmod app_infra;\nfn f() { app_infra::db::connect(); }",
+            "mod app_infra;\nmod tests {\n    use super::*;\n    fn t() { app_infra::db::connect(); }\n}",
+            "use crate::helpers::*;\nfn f() { app_infra::db::connect(); }",
+            "mod helpers;\nuse helpers::*;\nfn f() { app_infra::db::connect(); }",
+        ] {
+            let graph = collect_dependent(code);
+            assert!(
+                graph.sites(&name("domain"), &name("infra")).is_empty(),
+                "{code}"
+            );
+        }
     }
 }

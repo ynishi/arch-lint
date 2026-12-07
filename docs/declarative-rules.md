@@ -79,7 +79,11 @@ What follows from that, and what is not followed:
   re-exports, type aliases, qualified self types (`<Uuid>::new_v7()`), method
   call syntax and the inside of macros are not resolved. A glob in an inner
   block can hide a named import of the outer scope without being noticed;
-  suppress such a report with an allow.
+  suppress such a report with an allow. This holds for the import of a crate
+  name too: with `use app_infra;` at the top of a module and a glob of the
+  crate's own modules in a function body, `app_infra::db::connect()` in that
+  body is still followed as the dependency, as the import of an outer scope is
+  (see [How scope paths resolve](#how-scope-paths-resolve)).
 
 `[[deny-scope-dep]]` and `[[layering]]` follow the names a `use` binds for
 inline paths as well; see [Names bound by `use`](#names-bound-by-use).
@@ -339,6 +343,39 @@ file belongs to.
   within the analyzer root, whose `Cargo.toml` has a `[package]` table. A
   virtual manifest (`[workspace]` only) is not a package. A file under no
   package resolves against the analyzer root.
+- **Another package under the analyzer root** is reached by the name the
+  referencing package's `Cargo.toml` gives it: its library crate name
+  (`[lib] name`, or the package name with `-` turned into `_`), or the key of a
+  renamed dependency (`db = { package = "app-infra", path = "../app-infra" }`
+  makes `db::` mean `app-infra`). `{ workspace = true }` is taken from the
+  nearest `[workspace]` manifest above the package (or `package.workspace`). A
+  file in `src/` sees `[dependencies]`; one in `tests/`, `examples/` or
+  `benches/` also sees `[dev-dependencies]`; the build script (`build.rs`, or
+  `package.build`; none with `build = false`) sees `[build-dependencies]`; each
+  with its `[target.*]` form. `app_infra::db::connect` then resolves like
+  `crate::db::connect` inside `app-infra`. Only packages of edition 2018 or
+  later are followed (a package without an `edition` is of edition 2015).
+- The first segment is taken as a crate only when nothing in the file can be
+  that name. An item the file declares (`mod app_infra;`) or an import is that
+  name; a parent's item taken with `use super::*;` is the path to it
+  (`super::app_infra`). A glob of the crate's own modules
+  (`use crate::prelude::*;`, `use helpers::*;`, `use Kind::*;` of an imported
+  `Kind`) could bring any name, so in its module (and in modules that take it
+  with `use super::*;`) a path in code that starts with a name the file does
+  not declare is not followed. A `use` line is still followed: rustc stops a
+  `use` line whose first segment both a glob and a dependency name (E0659), so
+  in a file that compiles it is the dependency. A name bound by such a line
+  (`use app_infra as infra;`) is the dependency in code too, so `infra::x()`
+  is followed. A glob of an external crate (`use std::io::prelude::*;`) or of
+  an enum declared in the same module does not stop a path in code either. An
+  item macro
+  hides the names that appear in its tokens other than as the start of a path
+  (`cfg_if! { .. mod sys; }` hides `sys`; `lazy_static! { static ref POOL:
+  app_infra::Pool = .. }` does not hide `app_infra`); an item macro with a glob
+  import inside (`cfg_if! { .. pub use self::imp::*; }`) counts as a glob of the
+  crate's own modules; `include!` and other `include`-named macros hide every
+  name. Run with `RUST_LOG=arch_lint_core=debug` to see each reference skipped
+  this way. A leading `::` always means a crate.
 
 So one config at a workspace root covers its member crates, with scopes
 written as paths from that root:
@@ -362,15 +399,88 @@ message = "Domain must not depend on infra."
 `crate::infra::db::connect()` in `crates/app-core/src/domain/mod.rs` resolves
 to `crates/app-core/src/infra/db.rs` (or `.../db/mod.rs`) and is reported.
 
+The same config layers the member crates of a workspace when scopes are the
+crates:
+
+```toml
+[[scopes]]
+name = "domain"
+paths = ["crates/app-domain/src/**"]
+
+[[scopes]]
+name = "infra"
+paths = ["crates/app-infra/src/**"]
+
+[[deny-scope-dep]]
+from = "domain"
+to = ["infra"]
+message = "Domain must not use infra."
+```
+
+With `app-infra = { path = "../app-infra" }` in the `[dependencies]` of
+`app-domain`, `use app_infra::db::Pool;` and `app_infra::db::connect()` in
+`crates/app-domain/src/` resolve to `crates/app-infra/src/db/...` and are
+reported, and so are they as edges of `arch-lint graph`.
+
 Limitations:
 
 - `[lib] path` and `[[bin]] path` overrides are ignored: the source root is
-  always `<package>/src`.
+  always `<package>/src`. `[[test]]`, `[[bin]]` and `[[example]]` `path`
+  overrides are not read either, and code under `#[cfg(test)]` in `src/` does
+  not see `[dev-dependencies]`.
 - `crate::` in a file under `tests/`, `examples/`, `benches/` or
   `src/bin/*.rs` — each its own crate — still maps to `<package>/src`;
   `self::` and `super::` are not resolved there.
-- Cross-crate references (`use other_crate::...`) and bare paths are not
-  followed; neither are `pub use` re-export chains.
+- References to other packages are followed only for packages under the
+  analyzer root, by the names the referencing package's own `Cargo.toml`
+  declares for the target the file belongs to. A version-only or git
+  dependency, a crate outside the analyzer root, a dependency replaced through
+  `[patch]`, and the package's own library named from its tests, binaries or
+  examples (`my_crate::...`) are not followed. Neither are packages of edition
+  2015, including those with no `edition`. Bare paths of the package's own
+  modules and `pub use` re-export chains are not followed.
+- In a module that has a glob of the crate's own modules (`use crate::prelude::*;`,
+  `use helpers::*;`, `use super::*;` reaching another file, or `use Kind::*;` of
+  an imported `Kind`), a path in code that starts with a name of another
+  package (`app_infra::db::connect()`) is not followed, and neither in modules
+  that take that module's names with `use super::*;`. Such a glob could bring
+  in a name equal to a dependency's. `use` lines are followed (see above), and
+  so are the paths through a name a `use` line binds. Globs of external crates
+  (`use std::io::prelude::*;`) and of an enum declared in the same module do
+  not have this effect. With `RUST_LOG=arch_lint_core=debug` each skipped
+  reference is logged.
+- An item macro hides the names that appear in its tokens other than as the
+  start of a path, an item macro with a glob import inside counts as a glob of
+  the crate's own modules even when the glob is of an external crate, and
+  `include!` or any macro whose name starts with `include` hides every name in
+  its module (see above). Unlike a glob, an item macro hides the names of `use`
+  lines too.
+- A crate root's `extern crate x as name;` is not seen from other files. When a
+  dependency in `Cargo.toml` has the same `name`, a path starting with `name`
+  is taken to that dependency and can be reported wrongly (rustc takes `name`
+  to the crate `x`).
+- A name the file declares is never taken as a crate, whatever its
+  `#[cfg(..)]`.
+- A path that is only a crate name (`use app_infra as infra;`) reaches no scope
+  by itself; the paths through the name it binds are reported where they are
+  written.
+- `{ workspace = true }` is taken from the nearest manifest with `[workspace]`
+  above the package (or `package.workspace`) among the manifests the analysis
+  sees; membership is not checked. When the analyzer root is narrowed to one
+  member, inherited entries are not followed (logged at debug level).
+- Some names cannot be seen, and a path that starts with one equal to a
+  dependency's name is taken to the dependency and can be reported wrongly;
+  allow it where it is written. These are:
+  - names a macro builds from pieces (`paste!`), writes from its own
+    definition, or makes from a name it is given only before `::`
+    (`m!(app_infra::x)` expanding to `mod app_infra {}`)
+  - names a procedural macro (attribute, derive or function-like) generates
+  - names a statement macro inside a function defines
+  - a name an external crate's glob import brings in
+  - a name that a glob in an inner block (a function body) brings in, when the
+    module has a `use app_infra;` or another import of the name: the import is
+    followed, as an import of an outer scope always is, whatever such a glob
+    could shadow it with
 - When the analyzer root is inside a package (say `crates/app-core/src`), no
   manifest is seen and paths resolve against the analyzer root.
 - A package whose `Cargo.toml` is excluded from the analysis (but whose
@@ -430,8 +540,12 @@ What is not followed:
   `crate::infra::self`, so a scope that names the module file exactly
   (`paths = ["src/infra/mod.rs"]`) is not reached by that line. The inline
   paths through the name it binds are.
-- A name bound to another crate (`use app_infra as infra;`) reaches no scope,
-  as before; resolving across crates is not done.
+- A name bound to another package of the project (`use app_infra as infra;`)
+  is followed: `infra::db::connect()` is reported where it is written, as the
+  path `app_infra::db::connect` (`` `infra::db::connect` (resolves to
+  `app_infra::db::connect`) ``). The `use` line itself, which is only the
+  package, reaches no scope. See [How scope paths resolve](#how-scope-paths-resolve)
+  for what is a package.
 - A path that starts with a module the file itself declares (`mod db;`
   followed by `db::connect()`) is a name of the file, not an import, and is
   not followed. Write `self::db::connect()` to have it checked.

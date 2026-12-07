@@ -583,7 +583,11 @@ fn build_violation(
 
 #[cfg(test)]
 mod test_support {
+    use std::path::PathBuf;
+
     use crate::context::FileContext;
+    use crate::manifest;
+    use crate::packages::Packages;
 
     pub(super) fn parse_file(code: &str) -> syn::File {
         syn::parse_file(code).expect("test code should parse")
@@ -591,6 +595,56 @@ mod test_support {
 
     pub(super) fn make_ctx<'a>(path: &'a str, content: &'a str) -> FileContext<'a> {
         crate::test_utils::file_ctx(path, content, false)
+    }
+
+    // ── packages ──
+
+    /// A virtual workspace manifest.
+    pub(super) const VIRTUAL_ROOT: &str = "[workspace]\nmembers = [\"crates/*\"]\n";
+
+    /// The dependency table of a package that depends on `crates/app-infra`.
+    pub(super) const INFRA_DEPENDENCY: &str =
+        "\n[dependencies]\napp-infra = { path = \"../app-infra\" }\n";
+
+    /// A manifest of edition 2021 with `body` after its `[package]` table.
+    pub(super) fn package_manifest(name: &str, body: &str) -> String {
+        format!("[package]\nname = \"{name}\"\nedition = \"2021\"\n{body}")
+    }
+
+    /// Links manifests, each as its directory (relative to the root) and its
+    /// text, into the packages of a project.
+    pub(super) fn link_packages(manifests: &[(&str, &str)]) -> Packages {
+        let facts = manifests
+            .iter()
+            .map(|(dir, text)| {
+                (
+                    PathBuf::from(dir),
+                    manifest::parse(text).expect("test manifest should parse"),
+                )
+            })
+            .collect::<Vec<_>>();
+        Packages::link(&facts).packages
+    }
+
+    /// A workspace of `crates/app-domain`, whose manifest has `domain_body`
+    /// after its `[package]` table, and `crates/app-infra`.
+    pub(super) fn app_packages(domain_body: &str) -> Packages {
+        let domain = package_manifest("app-domain", domain_body);
+        let infra = package_manifest("app-infra", "");
+        link_packages(&[
+            ("", VIRTUAL_ROOT),
+            ("crates/app-domain", domain.as_str()),
+            ("crates/app-infra", infra.as_str()),
+        ])
+    }
+
+    /// Like [`make_ctx`], for a file of one of `packages`.
+    pub(super) fn make_ctx_in<'a>(
+        packages: &'a Packages,
+        path: &'a str,
+        content: &'a str,
+    ) -> FileContext<'a> {
+        make_ctx(path, content).with_packages(packages)
     }
 }
 
