@@ -9,6 +9,15 @@
 //! a file belongs to, which target of it the file is, and which package a name
 //! stands for in that target.
 //!
+//! What a file of a package *is* (a module of the library, a binary, a test, the
+//! build script) is decided in one place: `Layout::classify`, over the layout the
+//! manifest gives the package (where its library's crate root file is, where its
+//! build script is). The target of a file ([`FileRole::target`]), its module path
+//! ([`FileRole::module_path`]) and the directory `crate::` paths are looked up in
+//! ([`SourceDir`]) all follow from that layout, so they cannot disagree. The
+//! library is in `src/lib.rs` unless `[lib] path` says otherwise; a library whose
+//! `[lib] path` leaves the package is one this analysis cannot see.
+//!
 //! This module is pure. It is built by [`Packages::link`] from the facts
 //! `manifest::parse` read out of each `Cargo.toml`, so every decision about
 //! the Cargo rules (what a crate is called in code, which dependencies a target
@@ -24,13 +33,22 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::manifest::{
-    BuildFacts, DepFacts, DepSource, DepTable, EditionFacts, ManifestFacts, ManifestIssue,
-    PackageFacts, WorkspaceFacts,
+    BuildFacts, DepFacts, DepSource, DepTable, EditionFacts, LibPathFacts, ManifestFacts,
+    ManifestIssue, PackageFacts, WorkspaceFacts,
 };
 
-/// The directory of a package that holds its library's modules: the one owner
-/// of the `src` convention. A `[lib] path` override is not read.
-pub(crate) const SOURCE_DIR: &str = "src";
+/// The crate root file of the library when `[lib] path` is not written.
+const DEFAULT_LIB_ROOT: &str = "src/lib.rs";
+
+/// The directory Cargo finds the binaries of a package in: `src/main.rs` and
+/// `src/bin/`.
+const BIN_DIR: &str = "src";
+
+/// The file of `BIN_DIR` that is the crate root of the default binary.
+const BIN_MAIN: &str = "main.rs";
+
+/// The directory of `BIN_DIR` that holds one binary per file.
+const BIN_SUBDIR: &str = "bin";
 
 /// The directories of a package whose files are targets that also see
 /// `[dev-dependencies]`.
@@ -38,6 +56,10 @@ const DEV_DIRS: [&str; 3] = ["tests", "examples", "benches"];
 
 /// The build script Cargo looks for when `package.build` is not written.
 const DEFAULT_BUILD_SCRIPT: &str = "build.rs";
+
+/// The file stem of a module that is the file of its directory: `a/mod.rs` is
+/// the module `a`.
+const MODULE_FILE_STEM: &str = "mod";
 
 /// What a crate is called in code: the name of a library, or the key of a
 /// renamed dependency, with `-` written as `_` (the one place that is done).
@@ -116,6 +138,287 @@ impl BuildScript {
     }
 }
 
+/// The crate root file of a library, relative to its package: a normalized
+/// path that stays in the package and has a file name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrateRootFile(PathBuf);
+
+impl CrateRootFile {
+    /// `None` when the path leaves the package or names no file (`"."`,
+    /// `"x/.."`).
+    fn new(written: &Path) -> Option<Self> {
+        normalize(written)
+            .filter(|path| path.file_name().is_some())
+            .map(Self)
+    }
+
+    /// The directory the modules of the library are in, relative to the
+    /// package; empty when the root file is in the package directory itself.
+    fn dir(&self) -> &Path {
+        self.0.parent().unwrap_or(Path::new(""))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// Where the library of a package is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LibSource {
+    /// Its crate root file, in the package.
+    At(CrateRootFile),
+    /// `[lib] path` points outside the package (or names no file): the
+    /// package has no library module this analysis can see.
+    Outside,
+}
+
+impl LibSource {
+    /// A library that is where `[lib] path` says; a path that is not a string
+    /// is read as not written (the manifest has already said so).
+    fn of(facts: &LibPathFacts) -> Self {
+        match facts {
+            LibPathFacts::Default | LibPathFacts::Malformed => {
+                Self::At(CrateRootFile(PathBuf::from(DEFAULT_LIB_ROOT)))
+            }
+            LibPathFacts::Path(path) => CrateRootFile::new(path).map_or(Self::Outside, Self::At),
+        }
+    }
+
+    /// Whether `path` (relative to the package) is the crate root file.
+    fn is_root_file(&self, path: &Path) -> bool {
+        matches!(self, Self::At(root) if root.path() == path)
+    }
+
+    /// Whether the modules of the library are in `dir` (relative to the
+    /// package).
+    fn is_in_dir(&self, dir: &Path) -> bool {
+        matches!(self, Self::At(root) if root.dir() == dir)
+    }
+}
+
+/// How the files of a package are laid out: the one owner of the `src/lib.rs`
+/// default, of `[lib] path`, and of the directories Cargo finds targets in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Layout {
+    lib: LibSource,
+    build: BuildScript,
+}
+
+/// What a file of a package is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FileRole {
+    /// The build script.
+    Build,
+    /// The crate root of the library, or a module of it.
+    Lib(ModulePath),
+    /// `src/main.rs` of a package whose library is in `src/` too: the crate
+    /// root of a binary whose modules are looked up where the library's are.
+    BinRoot,
+    /// A file under `src/` that is not of the library: under `src/bin/`, or
+    /// anywhere under `src/` (`src/main.rs` included) when the library is
+    /// elsewhere.
+    Bin,
+    /// Under `tests/`, `examples/` or `benches/`.
+    Dev,
+    /// Anything else.
+    Other,
+}
+
+impl FileRole {
+    /// The target the file is part of: the dependency table its names are
+    /// looked up in.
+    pub(crate) fn target(&self) -> TargetKind {
+        match self {
+            Self::Build => TargetKind::Build,
+            Self::Lib(_) | Self::BinRoot | Self::Bin => TargetKind::Source,
+            Self::Dev => TargetKind::Dev,
+            Self::Other => TargetKind::Other,
+        }
+    }
+
+    /// The module path of the file in its crate; `None` when it has none.
+    pub(crate) fn module_path(self) -> Option<ModulePath> {
+        match self {
+            Self::Lib(path) => Some(path),
+            Self::BinRoot => Some(ModulePath::root()),
+            Self::Build | Self::Bin | Self::Dev | Self::Other => None,
+        }
+    }
+}
+
+/// The module path of a file in its crate, without the leading `crate`; empty
+/// for the crate root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModulePath(Vec<String>);
+
+impl ModulePath {
+    fn root() -> Self {
+        Self(Vec::new())
+    }
+
+    /// The segments, outermost module first.
+    pub(crate) fn into_segments(self) -> Vec<String> {
+        self.0
+    }
+}
+
+/// The directory the modules of a library are looked up in, relative to the
+/// analyzer root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceDir(PathBuf);
+
+impl SourceDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// Where the `crate::` paths of a file are looked up: the source directory of
+/// the library, or nowhere when the library is not one this analysis can see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceAnchor(Option<SourceDir>);
+
+impl SourceAnchor {
+    pub(crate) fn source_dir(&self) -> Option<&SourceDir> {
+        self.0.as_ref()
+    }
+}
+
+impl From<Option<SourceDir>> for SourceAnchor {
+    fn from(dir: Option<SourceDir>) -> Self {
+        Self(dir)
+    }
+}
+
+/// The package at `dir`, with the layout of a package that writes nothing.
+#[cfg(test)]
+impl From<&Path> for SourceAnchor {
+    fn from(dir: &Path) -> Self {
+        Self(Layout::conventional().source_dir(dir))
+    }
+}
+
+impl Layout {
+    /// The layout of a package that writes nothing: `src/lib.rs`, `build.rs`.
+    fn conventional() -> Self {
+        Self {
+            lib: LibSource::of(&LibPathFacts::Default),
+            build: BuildScript::of(&BuildFacts::Default),
+        }
+    }
+
+    fn of(facts: &PackageFacts) -> Self {
+        Self {
+            lib: LibSource::of(&facts.lib_path),
+            build: BuildScript::of(&facts.build),
+        }
+    }
+
+    /// Whether the library is outside the package: `link` asks this to note
+    /// it, so the fact is carried once, by the type.
+    fn lib_is_outside(&self) -> bool {
+        matches!(self.lib, LibSource::Outside)
+    }
+
+    /// What the file at `in_package` (relative to the package) is. The one
+    /// place the order of the checks is written: the first that holds decides.
+    /// Every check reads the names of the path only (a leading `.` is none).
+    ///
+    /// 1. the build script, wherever it is (`build = "src/build.rs"` is the
+    ///    build script, not a module of the library)
+    /// 2. the crate root file of the library, whatever it is called
+    /// 3. under `tests/`, `examples/` or `benches/`: Cargo finds those whatever
+    ///    `[lib] path` says
+    /// 4. `src/main.rs`: the root of a binary that looks its modules up where
+    ///    the library's are when the library is in `src/` (`FileRole::BinRoot`),
+    ///    a file of a binary otherwise
+    /// 5. under `src/bin/`, or `src/bin.rs`: a file of a binary. The extension
+    ///    is removed from the whole path once, so `src/bin.d/x.rs` is not
+    /// 6. under the directory of the library (the file itself is under it, not
+    ///    only its stem: `src.rs` is not under `src/`): a module of it, with a
+    ///    trailing `mod` dropped (`a/mod.rs` is the module `a`)
+    /// 7. any other file under `src/`: a file of a binary
+    /// 8. anything else
+    fn classify(&self, in_package: &Path) -> FileRole {
+        // Every check below reads this path: the names of `in_package` only,
+        // so a leading `.` is not a segment.
+        let in_package: PathBuf = in_package
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .collect();
+        let in_package = in_package.as_path();
+        if self.build.is_at(in_package) {
+            return FileRole::Build;
+        }
+        if self.lib.is_root_file(in_package) {
+            return FileRole::Lib(ModulePath::root());
+        }
+        let first = text_segments(in_package).next();
+        if first.is_some_and(|dir| DEV_DIRS.contains(&dir)) {
+            return FileRole::Dev;
+        }
+        if in_package
+            .strip_prefix(BIN_DIR)
+            .is_ok_and(|rest| rest == Path::new(BIN_MAIN))
+        {
+            return if self.lib.is_in_dir(Path::new(BIN_DIR)) {
+                FileRole::BinRoot
+            } else {
+                FileRole::Bin
+            };
+        }
+        let without_extension = in_package.with_extension("");
+        let mut parts = text_segments(&without_extension);
+        if parts.next() == Some(BIN_DIR) && parts.next() == Some(BIN_SUBDIR) {
+            return FileRole::Bin;
+        }
+        if let LibSource::At(root) = &self.lib {
+            // Under the directory of the library is decided on the file as it
+            // is: `src.rs` is not under `src/`, whatever its stem is.
+            if let Ok(in_lib_dir) = in_package.strip_prefix(root.dir()) {
+                let in_lib_dir = in_lib_dir.with_extension("");
+                let mut module: Vec<String> =
+                    text_segments(&in_lib_dir).map(String::from).collect();
+                if module
+                    .last()
+                    .is_some_and(|last| last.as_str() == MODULE_FILE_STEM)
+                {
+                    module.pop();
+                }
+                return FileRole::Lib(ModulePath(module));
+            }
+        }
+        if first == Some(BIN_DIR) {
+            return FileRole::Bin;
+        }
+        FileRole::Other
+    }
+
+    /// The directory the `crate::` paths of the library are looked up in, for a
+    /// package at `package_dir`; `None` when the library is outside.
+    fn source_dir(&self, package_dir: &Path) -> Option<SourceDir> {
+        match &self.lib {
+            LibSource::At(root) => Some(SourceDir(package_dir.join(root.dir()))),
+            LibSource::Outside => None,
+        }
+    }
+}
+
+/// What the file at `relative_path` is when it is in no package: a file of a
+/// package that writes nothing, at the directory the path is relative to.
+pub(crate) fn conventional_role(relative_path: &Path) -> FileRole {
+    Layout::conventional().classify(relative_path)
+}
+
+/// The components of a path that are names, as text, in order.
+fn text_segments(path: &Path) -> impl Iterator<Item = &str> {
+    path.components().filter_map(|component| match component {
+        Component::Normal(part) => part.to_str(),
+        _ => None,
+    })
+}
+
 /// The crates a target of a package can name, by the name they have in code.
 type Externs = HashMap<CrateName, usize>;
 
@@ -123,7 +426,7 @@ type Externs = HashMap<CrateName, usize>;
 struct Package {
     dir: PathBuf,
     edition: Edition,
-    build: BuildScript,
+    layout: Layout,
     /// What `TargetKind::Source` sees.
     source: Externs,
     /// What `TargetKind::Dev` sees.
@@ -208,35 +511,29 @@ impl<'p> PackageRef<'p> {
         &self.package().dir
     }
 
-    /// Which target of the package the file at `relative_path` (relative to the
-    /// analyzer root) is part of.
-    ///
-    /// - the build script: [`TargetKind::Build`], wherever it is (a
-    ///   `build = "src/build.rs"` is the build script, not part of `src/`)
-    /// - under `src/`: [`TargetKind::Source`]
-    /// - under `tests/`, `examples/` or `benches/`: [`TargetKind::Dev`]
-    /// - anything else (the build script of `build = false` included):
-    ///   [`TargetKind::Other`]
-    pub(crate) fn target_of(self, relative_path: &Path) -> TargetKind {
+    /// What the file at `relative_path` (relative to the analyzer root) is in
+    /// this package: the build script, a module of the library, a file of a
+    /// binary, a test, or none of those (see `Layout::classify`).
+    pub(crate) fn role_of(self, relative_path: &Path) -> FileRole {
         let package = self.package();
         let in_package = relative_path
             .strip_prefix(&package.dir)
             .unwrap_or(relative_path);
-        if package.build.is_at(in_package) {
-            return TargetKind::Build;
-        }
-        let first = in_package
-            .components()
-            .next()
-            .and_then(|component| match component {
-                Component::Normal(part) => part.to_str(),
-                _ => None,
-            });
-        match first {
-            Some(SOURCE_DIR) => TargetKind::Source,
-            Some(dir) if DEV_DIRS.contains(&dir) => TargetKind::Dev,
-            _ => TargetKind::Other,
-        }
+        package.layout.classify(in_package)
+    }
+
+    /// Which target of the package the file at `relative_path` (relative to the
+    /// analyzer root) is part of: the target of its role.
+    pub(crate) fn target_of(self, relative_path: &Path) -> TargetKind {
+        self.role_of(relative_path).target()
+    }
+
+    /// The directory the `crate::` paths of the package's library are looked
+    /// up in, relative to the analyzer root; `None` when the library is not one
+    /// this analysis can see.
+    pub(crate) fn source_dir(self) -> Option<SourceDir> {
+        let package = self.package();
+        package.layout.source_dir(&package.dir)
     }
 
     /// What `name` stands for in a `target` of this package: the package a
@@ -297,13 +594,23 @@ impl<'p> From<&'p Path> for PathOrigin<'p> {
 }
 
 impl<'p> PathOrigin<'p> {
-    /// The directory `crate::` paths are resolved against: the package's, or
-    /// the directory of the file's origin when it is in no package (the one
-    /// place "no package" means the analyzer root).
+    /// The directory of the package, or the directory of the file's origin
+    /// when it is in no package (the one place "no package" means the analyzer
+    /// root).
     pub(crate) fn crate_root(self) -> &'p Path {
         match self {
             Self::Package { package, .. } => package.dir(),
             Self::Dir(dir) => dir,
+        }
+    }
+
+    /// The directory `crate::` paths are looked up in: the package's library,
+    /// or, for a file in no package, `src/` of the directory of its origin;
+    /// `None` when the library is not one this analysis can see.
+    pub(crate) fn source_dir(self) -> Option<SourceDir> {
+        match self {
+            Self::Package { package, .. } => package.source_dir(),
+            Self::Dir(dir) => Layout::conventional().source_dir(dir),
         }
     }
 
@@ -352,17 +659,23 @@ pub(crate) enum LinkNote {
     MissingName { dir: PathBuf, key: String },
     /// A form in a manifest the facts cannot take.
     Manifest { dir: PathBuf, issue: ManifestIssue },
+    /// `[lib] path` leads outside the package (or names no file), so the
+    /// package is taken to have no library to follow.
+    LibPathOutsidePackage { dir: PathBuf },
 }
 
 impl LinkNote {
     /// How loudly the note is said: the one place that decides it.
     ///
     /// A situation that follows from where the analysis was started (a path or
-    /// a workspace root outside the root) is `Debug`; one that is the
-    /// manifest's own doing is `Warn`.
+    /// a workspace root outside the root) or from a library this analysis
+    /// cannot see (a `[lib] path` outside the package) is `Debug`; one that is
+    /// the manifest's own doing is `Warn`.
     pub(crate) fn level(&self) -> NoteLevel {
         match self {
-            Self::PathOutsideRoot { .. } | Self::WorkspaceRootNotSeen { .. } => NoteLevel::Debug,
+            Self::PathOutsideRoot { .. }
+            | Self::WorkspaceRootNotSeen { .. }
+            | Self::LibPathOutsidePackage { .. } => NoteLevel::Debug,
             Self::WorkspaceRootNotAManifest { .. }
             | Self::NotInWorkspaceDependencies { .. }
             | Self::EditionNotInWorkspace { .. }
@@ -425,6 +738,11 @@ impl fmt::Display for LinkNote {
                 manifest_of(dir)
             ),
             Self::Manifest { dir, issue } => write!(f, "{}: {issue}", manifest_of(dir)),
+            Self::LibPathOutsidePackage { dir } => write!(
+                f,
+                "{}: `[lib] path` leads outside the package, so its library is not followed",
+                manifest_of(dir)
+            ),
         }
     }
 }
@@ -578,6 +896,13 @@ impl<'m> Linker<'m> {
 
         let edition = self.edition_of(dir, facts, workspace);
 
+        let layout = Layout::of(facts);
+        if layout.lib_is_outside() {
+            self.note(LinkNote::LibPathOutsidePackage {
+                dir: dir.to_path_buf(),
+            });
+        }
+
         let mut tables = Tables::default();
         for dep in &facts.deps {
             let Some(resolved) = self.resolve(dir, dep, workspace) else {
@@ -592,7 +917,7 @@ impl<'m> Linker<'m> {
         Package {
             dir: dir.to_path_buf(),
             edition,
-            build: BuildScript::of(&facts.build),
+            layout,
             source: self.settle(dir, tables.source),
             dev: self.settle(dir, tables.dev),
             build_deps: self.settle(dir, tables.build),
@@ -1172,6 +1497,291 @@ mod tests {
         assert_eq!(target_of_build_rs("1"), TargetKind::Build);
     }
 
+    // ── the layout of a package ──
+
+    /// The layout of a package whose manifest has `body` after its `[package]`
+    /// table.
+    fn layout_of(body: &str) -> Layout {
+        let facts = manifest::parse(&member("p", body)).expect("test manifest should parse");
+        Layout::of(&facts.package.expect("package"))
+    }
+
+    /// The layout of a package whose `[lib] path` is `path`.
+    fn lib_at(path: &str) -> Layout {
+        layout_of(&format!("\n[lib]\npath = \"{path}\"\n"))
+    }
+
+    fn module(parts: &[&str]) -> ModulePath {
+        ModulePath(parts.iter().map(|part| (*part).to_string()).collect())
+    }
+
+    /// The role of a file of the library, at the module `parts`.
+    fn lib(parts: &[&str]) -> FileRole {
+        FileRole::Lib(module(parts))
+    }
+
+    /// What each file of `cases` is in `layout`.
+    fn assert_roles(layout: &Layout, cases: &[(&str, FileRole)]) {
+        for (path, expected) in cases {
+            assert_eq!(
+                &layout.classify(Path::new(path)),
+                expected,
+                "role of {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn lib_source_of_a_manifest() {
+        let at = |path: &str| LibSource::At(CrateRootFile(PathBuf::from(path)));
+        let written = |path: &str| LibSource::of(&LibPathFacts::Path(PathBuf::from(path)));
+
+        assert_eq!(LibSource::of(&LibPathFacts::Default), at("src/lib.rs"));
+        assert_eq!(written("lib/lib.rs"), at("lib/lib.rs"));
+        assert_eq!(written("lib.rs"), at("lib.rs"));
+        assert_eq!(written("../x/lib.rs"), LibSource::Outside);
+        assert_eq!(written("."), LibSource::Outside);
+        assert_eq!(written("x/.."), LibSource::Outside);
+        assert_eq!(LibSource::of(&LibPathFacts::Malformed), at("src/lib.rs"));
+    }
+
+    #[test]
+    fn lib_path_outside_the_package_is_noted() {
+        let linked = link(&[(
+            "crates/domain",
+            &member("domain", "\n[lib]\npath = \"../x/lib.rs\"\n"),
+        )]);
+
+        assert_eq!(
+            linked.notes,
+            [LinkNote::LibPathOutsidePackage {
+                dir: PathBuf::from("crates/domain")
+            }]
+        );
+        assert_eq!(linked.notes[0].level(), NoteLevel::Debug);
+    }
+
+    /// A package that writes no `[lib] path` is classified as it always was:
+    /// by `target_of` for the target, and by the module path of `FileContext`.
+    #[test]
+    fn conventional_layout_classifies_as_before() {
+        let cases = [
+            (
+                "src/lib.rs",
+                lib(&[]),
+                TargetKind::Source,
+                Some(module(&[])),
+            ),
+            (
+                "src/main.rs",
+                FileRole::BinRoot,
+                TargetKind::Source,
+                Some(module(&[])),
+            ),
+            ("src/bin/x.rs", FileRole::Bin, TargetKind::Source, None),
+            ("src/bin.rs", FileRole::Bin, TargetKind::Source, None),
+            (
+                "src/a/mod.rs",
+                lib(&["a"]),
+                TargetKind::Source,
+                Some(module(&["a"])),
+            ),
+            (
+                "src/foo/lib.rs",
+                lib(&["foo", "lib"]),
+                TargetKind::Source,
+                Some(module(&["foo", "lib"])),
+            ),
+            (
+                "src/cli/main.rs",
+                lib(&["cli", "main"]),
+                TargetKind::Source,
+                Some(module(&["cli", "main"])),
+            ),
+            (
+                "src/mod.rs",
+                lib(&[]),
+                TargetKind::Source,
+                Some(module(&[])),
+            ),
+            (
+                "src/main/mod.rs",
+                lib(&["main"]),
+                TargetKind::Source,
+                Some(module(&["main"])),
+            ),
+            (
+                "src/tests/x.rs",
+                lib(&["tests", "x"]),
+                TargetKind::Source,
+                Some(module(&["tests", "x"])),
+            ),
+            (
+                "src/bin.d/x.rs",
+                lib(&["bin.d", "x"]),
+                TargetKind::Source,
+                Some(module(&["bin.d", "x"])),
+            ),
+            ("tests/t.rs", FileRole::Dev, TargetKind::Dev, None),
+            ("build.rs", FileRole::Build, TargetKind::Build, None),
+            ("docs/x.rs", FileRole::Other, TargetKind::Other, None),
+        ];
+        let layout = Layout::conventional();
+
+        for (path, expected, target, module_path) in cases {
+            let role = layout.classify(Path::new(path));
+            assert_eq!(role.target(), target, "target of {path}");
+            assert_eq!(role.clone().module_path(), module_path, "module of {path}");
+            assert_eq!(role, expected, "role of {path}");
+        }
+
+        // `build = false` leaves `build.rs` a file like any other.
+        assert_roles(
+            &layout_of("build = false\n"),
+            &[("build.rs", FileRole::Other)],
+        );
+    }
+
+    /// A file that is named like the directory of the library (`src.rs`,
+    /// `lib.rs` for a library in `lib/`) is not in that directory.
+    #[test]
+    fn file_named_like_the_source_directory_is_no_module() {
+        assert_roles(&Layout::conventional(), &[("src.rs", FileRole::Other)]);
+        assert_eq!(FileRole::Other.module_path(), None);
+        assert_roles(&lib_at("lib/lib.rs"), &[("lib.rs", FileRole::Other)]);
+        assert_roles(
+            &lib_at("src/mylib.rs"),
+            &[("src.rs", FileRole::Other), ("src/mylib.rs", lib(&[]))],
+        );
+    }
+
+    /// A leading `.` is not a segment: `./src/a.rs` is `src/a.rs`.
+    #[test]
+    fn leading_dot_is_not_a_segment() {
+        assert_roles(
+            &Layout::conventional(),
+            &[
+                ("./src/a.rs", lib(&["a"])),
+                ("./src/main.rs", FileRole::BinRoot),
+                ("./src/bin/x.rs", FileRole::Bin),
+                ("./tests/t.rs", FileRole::Dev),
+                ("./build.rs", FileRole::Build),
+            ],
+        );
+    }
+
+    /// The build script is not a module of the library, wherever it is.
+    #[test]
+    fn build_script_under_src_is_no_module_of_the_library() {
+        let layout = layout_of("build = \"src/build.rs\"\n");
+
+        assert_roles(
+            &layout,
+            &[("src/build.rs", FileRole::Build), ("src/a.rs", lib(&["a"]))],
+        );
+        assert_eq!(FileRole::Build.module_path(), None);
+    }
+
+    #[test]
+    fn layout_with_a_lib_path() {
+        assert_roles(
+            &lib_at("lib/lib.rs"),
+            &[
+                ("lib/lib.rs", lib(&[])),
+                ("lib/domain/mod.rs", lib(&["domain"])),
+                ("lib/infra/db.rs", lib(&["infra", "db"])),
+                ("lib/bin/x.rs", lib(&["bin", "x"])),
+                ("src/main.rs", FileRole::Bin),
+                ("src/bin/x.rs", FileRole::Bin),
+                ("src/cli.rs", FileRole::Bin),
+                ("tests/t.rs", FileRole::Dev),
+                ("build.rs", FileRole::Build),
+                ("docs/x.rs", FileRole::Other),
+            ],
+        );
+    }
+
+    /// A library whose root file is in the package directory itself.
+    #[test]
+    fn layout_with_the_root_file_in_the_package_directory() {
+        assert_roles(
+            &lib_at("lib.rs"),
+            &[
+                ("lib.rs", lib(&[])),
+                ("a/b.rs", lib(&["a", "b"])),
+                ("tests/t.rs", FileRole::Dev),
+                ("build.rs", FileRole::Build),
+                ("src/main.rs", FileRole::Bin),
+                ("src/x.rs", lib(&["src", "x"])),
+            ],
+        );
+    }
+
+    /// The root file of the library is in a directory of tests: the file is
+    /// the library, and the others in it are tests.
+    #[test]
+    fn layout_with_the_root_file_under_tests() {
+        assert_roles(
+            &lib_at("tests/lib.rs"),
+            &[("tests/lib.rs", lib(&[])), ("tests/t.rs", FileRole::Dev)],
+        );
+    }
+
+    /// A root file renamed within `src/`: the directory is still `src/`, so
+    /// `src/main.rs` is a binary that looks its modules up there.
+    #[test]
+    fn layout_with_a_renamed_root_in_src() {
+        assert_roles(
+            &lib_at("src/mylib.rs"),
+            &[
+                ("src/mylib.rs", lib(&[])),
+                ("src/lib.rs", lib(&["lib"])),
+                ("src/a.rs", lib(&["a"])),
+                ("src/main.rs", FileRole::BinRoot),
+                ("src/bin/x.rs", FileRole::Bin),
+            ],
+        );
+    }
+
+    #[test]
+    fn layout_with_the_library_outside() {
+        let layout = lib_at("../x/lib.rs");
+
+        assert!(layout.lib_is_outside());
+        assert_roles(
+            &layout,
+            &[
+                ("src/lib.rs", FileRole::Bin),
+                ("src/main.rs", FileRole::Bin),
+                ("src/a.rs", FileRole::Bin),
+                ("tests/t.rs", FileRole::Dev),
+            ],
+        );
+        assert_eq!(layout.source_dir(Path::new("crates/x")), None);
+    }
+
+    #[test]
+    fn source_dir_of_a_layout() {
+        let source_dir = |layout: Layout| {
+            layout
+                .source_dir(Path::new("crates/x"))
+                .map(|dir| dir.path().to_path_buf())
+        };
+
+        assert_eq!(
+            source_dir(Layout::conventional()),
+            Some(PathBuf::from("crates/x/src"))
+        );
+        assert_eq!(
+            source_dir(lib_at("lib/lib.rs")),
+            Some(PathBuf::from("crates/x/lib"))
+        );
+        assert_eq!(
+            source_dir(lib_at("lib.rs")),
+            Some(PathBuf::from("crates/x"))
+        );
+    }
+
     // ── what is ambiguous, and what is not ──
 
     #[test]
@@ -1341,6 +1951,10 @@ mod tests {
                     key,
                 },
                 NoteLevel::Warn,
+            ),
+            (
+                LinkNote::LibPathOutsidePackage { dir: dir.clone() },
+                NoteLevel::Debug,
             ),
             (
                 LinkNote::Manifest {

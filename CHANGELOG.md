@@ -10,6 +10,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **The scope rules (`[[deny-scope-dep]]` ALD003, `[[layering]]` ALD004) and
+  the scope graph (ALD009-ALD011, `arch-lint graph`) now read `[lib] path`
+  (#30).** The modules of a library are looked up in the directory of its
+  crate root file, not always `<package>/src`: with
+  `[lib] path = "lib/lib.rs"`, `crate::`, `self::` and `super::` paths in
+  `lib/**` resolve against `lib/`, the files under `lib/` see the package's
+  dependencies, and another package that depends on it reaches its modules in
+  `lib/`. What a file of a package is (a module of the library, a binary, a
+  test, the build script) is now decided in one place, so its target and its
+  module path (the public `FileContext::module_path`, now `["crate", ..]` for
+  `lib/**`) agree. A few results change: when the library is not in `src/`, the
+  files under `src/` (`src/main.rs` included) are files of a binary, with no
+  module path (`self::` and `super::` are not followed; `crate::` still
+  resolves against the library); the build script of `build = "src/build.rs"`
+  is no module of the library; a `[lib] path` that leaves the package means the
+  package has no library to follow (logged at debug level); and a `[lib] path`
+  that is not a string is warned about and read as the default `src/lib.rs`.
+  Packages that write no `[lib] path` are unchanged, except for the
+  `build = "src/build.rs"` case above and a file in the package directory that
+  is named like the source directory (`src.rs`), which is no module of the
+  library (it had the module path `["crate"]`). The `path` of `[[bin]]`,
+  `[[test]]`, `[[example]]` and `[[bench]]` is still not read. See `docs/declarative-rules.md` for the
+  limitations.
+
+- **The scope rules (`[[deny-scope-dep]]` ALD003, `[[layering]]` ALD004) and
   the scope graph (ALD009-ALD011, `arch-lint graph`) now follow references to
   other packages under the analyzer root.** A path that starts with the name a
   package's `Cargo.toml` gives another package under the root — its library

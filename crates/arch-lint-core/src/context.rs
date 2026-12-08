@@ -1,7 +1,7 @@
 //! Context types for rule execution.
 
 use crate::declarative::graph::ScopeGraph;
-use crate::packages::{PackageRef, Packages, PathOrigin, SOURCE_DIR};
+use crate::packages::{conventional_role, ModulePath, PackageRef, Packages, PathOrigin};
 use std::path::{Path, PathBuf};
 
 /// Context provided to per-file rules.
@@ -25,13 +25,21 @@ pub struct FileContext<'a> {
     /// (e.g., `["crate", "module", "submodule"]`; `["crate"]` for the crate
     /// root file itself).
     ///
-    /// `src/foo/bar.rs` is `["crate", "foo", "bar"]` and `src/foo/mod.rs` is
-    /// `["crate", "foo"]`; `src/lib.rs` and `src/main.rs` are the crate root,
-    /// while a nested `src/foo/lib.rs` is the module `foo::lib`.
+    /// For a package whose library is in `src/` (the default, or a `[lib] path`
+    /// in `src/`): `src/foo/bar.rs` is `["crate", "foo", "bar"]` and
+    /// `src/foo/mod.rs` is `["crate", "foo"]`; `src/lib.rs` and `src/main.rs`
+    /// are the crate root, while a nested `src/foo/lib.rs` is the module
+    /// `foo::lib`. When `[lib] path` puts the library elsewhere, the paths are
+    /// relative to the directory of its crate root file: with
+    /// `[lib] path = "lib/lib.rs"`, `lib/domain/mod.rs` is
+    /// `["crate", "domain"]`.
     ///
     /// Empty means no crate-relative module path can be determined: the file
-    /// is outside `src/`, or under `src/bin/`, each of which is its own crate
-    /// root. See [`FileContext::crate_module`].
+    /// is not a module of the library. It is outside the library's directory,
+    /// under `src/bin/`, or the build script, each of which is its own crate
+    /// root; and when the library is not in `src/`, a file under `src/`
+    /// (`src/main.rs` included) is one of a binary. See
+    /// [`FileContext::crate_module`].
     pub module_path: Vec<String>,
     /// Path relative to the project root.
     pub relative_path: PathBuf,
@@ -53,7 +61,7 @@ impl<'a> FileContext<'a> {
         let relative_path = path
             .strip_prefix(root)
             .map_or_else(|_| path.to_path_buf(), Path::to_path_buf);
-        let module_path = Self::compute_module_path(&relative_path, Path::new(""));
+        let module_path = flatten(conventional_role(&relative_path).module_path());
 
         Self {
             path,
@@ -71,7 +79,7 @@ impl<'a> FileContext<'a> {
     pub(crate) fn with_packages(mut self, packages: &'a Packages) -> Self {
         self.package = packages.package_for(&self.relative_path);
         if let Some(package) = self.package {
-            self.module_path = Self::compute_module_path(&self.relative_path, package.dir());
+            self.module_path = flatten(package.role_of(&self.relative_path).module_path());
         }
         self
     }
@@ -133,50 +141,15 @@ impl<'a> FileContext<'a> {
         false
     }
 
-    /// Computes the module path of the file at `relative_path` within the
-    /// package at `crate_root` (both relative to the project root).
-    ///
-    /// Empty for a file outside the package's `src/` or under `src/bin/`:
-    /// each file under `src/bin/`, like one under `tests/` or `benches/`, is
-    /// its own crate root (there can be several `src/bin/*.rs` binaries in
-    /// one package), so there is no single module path for it.
-    ///
-    /// A trailing `mod` segment is always dropped (`src/a/mod.rs` is
-    /// `crate::a`: the file names a submodule of its parent directory, not
-    /// itself). `lib` or `main` is dropped only when it is the *sole*
-    /// remaining segment (`src/lib.rs` / `src/main.rs` are the crate root): a
-    /// nested `src/foo/lib.rs` or `src/cli/main.rs` is a real submodule that
-    /// happens to be named `lib` / `main`, and keeps its segment.
+    /// The module path of the file at `relative_path` within the package at
+    /// `crate_root` (both relative to the project root), for a package that
+    /// writes no `[lib] path`: what `conventional_role` says it is, flattened.
+    #[cfg(test)]
     fn compute_module_path(relative_path: &Path, crate_root: &Path) -> Vec<String> {
         let in_crate = relative_path
             .strip_prefix(crate_root)
             .unwrap_or(relative_path);
-        let mut segments: Vec<String> = in_crate
-            .with_extension("")
-            .components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(s) => s.to_str().map(String::from),
-                _ => None,
-            })
-            .collect();
-
-        if segments.first().map(String::as_str) != Some(SOURCE_DIR) {
-            return Vec::new();
-        }
-        segments.remove(0);
-
-        if segments.first().map(String::as_str) == Some("bin") {
-            return Vec::new();
-        }
-
-        let drop_last = segments.last().map(String::as_str) == Some("mod")
-            || (segments.len() == 1 && matches!(segments[0].as_str(), "lib" | "main"));
-        if drop_last {
-            segments.pop();
-        }
-
-        segments.insert(0, "crate".to_string());
-        segments
+        flatten(conventional_role(in_crate).module_path())
     }
 
     /// Calculates byte offset for a given line and column.
@@ -205,6 +178,16 @@ impl<'a> FileContext<'a> {
 
         offset
     }
+}
+
+/// The module path as [`FileContext::module_path`] has it: `crate` and then
+/// the segments; empty when the file has no module path.
+fn flatten(module: Option<ModulePath>) -> Vec<String> {
+    module.map_or_else(Vec::new, |module| {
+        let mut path = vec!["crate".to_string()];
+        path.extend(module.into_segments());
+        path
+    })
 }
 
 /// Context provided to project-wide rules.
@@ -376,6 +359,25 @@ mod tests {
             ctx.crate_module().map(<[String]>::to_vec),
             Some(vec!["domain".to_string()])
         );
+    }
+
+    #[test]
+    fn module_path_follows_lib_path() {
+        let manifest =
+            crate::manifest::parse("[package]\nname = \"a\"\n\n[lib]\npath = \"lib/lib.rs\"\n")
+                .expect("manifest");
+        let packages = Packages::link(&[(PathBuf::from("crates/a"), manifest)]).packages;
+        let module_path = |path: &str| {
+            FileContext::new(Path::new(path), "", Path::new("/ws"))
+                .with_packages(&packages)
+                .module_path
+        };
+
+        assert_eq!(
+            module_path("/ws/crates/a/lib/domain/mod.rs"),
+            vec!["crate", "domain"]
+        );
+        assert!(module_path("/ws/crates/a/src/main.rs").is_empty());
     }
 
     #[test]

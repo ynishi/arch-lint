@@ -23,14 +23,16 @@ pub(crate) struct ManifestFacts {
     pub(crate) issues: Vec<ManifestIssue>,
 }
 
-/// The `[package]` table, with the `[lib]` name and every dependency table of
-/// the manifest.
+/// The `[package]` table, with the `[lib]` name and path and every dependency
+/// table of the manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PackageFacts {
     /// `package.name`.
     pub(crate) name: Option<String>,
     /// `[lib] name`.
     pub(crate) lib_name: Option<String>,
+    /// `[lib] path`.
+    pub(crate) lib_path: LibPathFacts,
     /// `package.edition`.
     pub(crate) edition: EditionFacts,
     /// `package.workspace`: the directory of the workspace root, as written.
@@ -65,6 +67,18 @@ pub(crate) enum BuildFacts {
     /// A path to the build script.
     Path(PathBuf),
     /// Written, but not a boolean or a string.
+    Malformed,
+}
+
+/// How `[lib] path` is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LibPathFacts {
+    /// Not written: the default `src/lib.rs`.
+    Default,
+    /// The crate root file of the library, relative to the package, as
+    /// written.
+    Path(PathBuf),
+    /// Written, but not a string.
     Malformed,
 }
 
@@ -179,6 +193,10 @@ fn package_facts(
         name: string_field(package, "name", "package.name", issues),
         lib_name: table_at(manifest, "lib")
             .and_then(|lib| string_field(lib, "name", "lib.name", issues)),
+        lib_path: lib_path_facts(
+            table_at(manifest, "lib").and_then(|lib| lib.get("path")),
+            issues,
+        ),
         edition: edition_facts(package.get("edition"), issues),
         workspace: string_field(package, "workspace", "package.workspace", issues)
             .map(PathBuf::from),
@@ -246,6 +264,17 @@ fn build_facts(value: Option<&Value>, issues: &mut Vec<ManifestIssue>) -> BuildF
                 field: "package.build",
             });
             BuildFacts::Malformed
+        }
+    }
+}
+
+fn lib_path_facts(value: Option<&Value>, issues: &mut Vec<ManifestIssue>) -> LibPathFacts {
+    match value {
+        None => LibPathFacts::Default,
+        Some(Value::String(path)) => LibPathFacts::Path(PathBuf::from(path)),
+        Some(_) => {
+            issues.push(ManifestIssue::MalformedField { field: "lib.path" });
+            LibPathFacts::Malformed
         }
     }
 }
@@ -476,6 +505,40 @@ mod tests {
         ] {
             assert!(fields.contains(&expected), "{expected} in {fields:?}");
         }
+    }
+
+    #[test]
+    fn lib_path_is_read_as_written() {
+        let lib_path = |text: &str| {
+            let facts = facts(&format!("[package]\nname = \"a\"\n{text}"));
+            assert!(facts.issues.is_empty(), "{:?}", facts.issues);
+            facts.package.expect("package").lib_path
+        };
+
+        assert_eq!(lib_path(""), LibPathFacts::Default);
+        assert_eq!(
+            lib_path("[lib]\nname = \"a\"\n"),
+            LibPathFacts::Default,
+            "a `[lib]` table without a path"
+        );
+        assert_eq!(
+            lib_path("[lib]\npath = \"lib/lib.rs\"\n"),
+            LibPathFacts::Path(PathBuf::from("lib/lib.rs"))
+        );
+    }
+
+    #[test]
+    fn lib_path_that_is_not_a_string_is_an_issue() {
+        let facts = facts("[package]\nname = \"a\"\n\n[lib]\npath = 3\n");
+
+        assert_eq!(
+            facts.package.expect("package").lib_path,
+            LibPathFacts::Malformed
+        );
+        assert_eq!(
+            facts.issues,
+            [ManifestIssue::MalformedField { field: "lib.path" }]
+        );
     }
 
     #[test]

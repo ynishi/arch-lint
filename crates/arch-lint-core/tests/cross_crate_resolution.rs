@@ -423,6 +423,57 @@ fn nested_package_follows_its_own_dependencies() {
     );
 }
 
+/// `[lib] path` is where the modules of a library are looked up: by the
+/// `crate::` paths of the package itself, and by the paths of a package that
+/// depends on it. The graph records both references.
+#[test]
+fn lib_path_is_the_source_root() {
+    let lib_path = "\n[lib]\npath = \"lib/lib.rs\"\n";
+    let domain = domain_manifest(&format!("{lib_path}{INFRA_DEPENDENCY}"));
+    let infra = manifest("app-infra", Some("2021"), lib_path);
+    let toml = "[[scopes]]\nname = \"domain\"\n\
+                paths = [\"crates/app-domain/lib/domain/**\", \"crates/app-domain/lib/service.rs\"]\n\n\
+                [[scopes]]\nname = \"infra\"\n\
+                paths = [\"crates/app-domain/lib/infra/**\", \"crates/app-infra/lib/**\"]\n\n\
+                [[deny-scope-dep]]\nfrom = \"domain\"\nto = [\"infra\"]\n\
+                message = \"Domain must not use infra.\"\n";
+    let tmp = workspace(
+        &domain,
+        &[
+            ("crates/app-infra/Cargo.toml", &infra),
+            ("crates/app-infra/lib/lib.rs", "pub mod db;\n"),
+            ("crates/app-infra/lib/db.rs", "pub struct Pool;\n"),
+            (
+                "crates/app-domain/lib/lib.rs",
+                "pub mod domain;\npub mod infra;\npub mod service;\n",
+            ),
+            (
+                "crates/app-domain/lib/domain/mod.rs",
+                "use crate::infra::db;\n",
+            ),
+            ("crates/app-domain/lib/infra/db.rs", "pub fn connect() {}\n"),
+            (
+                "crates/app-domain/lib/service.rs",
+                "use app_infra::db::Pool;\n",
+            ),
+        ],
+    );
+
+    let (violations, graph) = run(tmp.path(), toml);
+
+    let mut hits = scope_dep_hits(&violations);
+    hits.sort();
+    assert_eq!(
+        hits,
+        [
+            ("crates/app-domain/lib/domain/mod.rs".to_string(), 1),
+            ("crates/app-domain/lib/service.rs".to_string(), 1),
+        ]
+    );
+    assert!(graph.has_edge(&name("domain"), &name("infra")));
+    assert_eq!(graph.sites(&name("domain"), &name("infra")).len(), 2);
+}
+
 /// A manifest that cannot be parsed is skipped: its files fall back to the
 /// enclosing package (here none), and the analysis goes on.
 #[test]

@@ -7,7 +7,7 @@ use syn::spanned::Spanned;
 
 use crate::context::FileContext;
 use crate::declarative::model::{DeclarativeConfig, ScopeDep, ScopeName};
-use crate::packages::{ExternLookup, PathOrigin, SOURCE_DIR};
+use crate::packages::{ExternLookup, PathOrigin, SourceAnchor};
 use crate::rule::Rule;
 use crate::types::{Location, Violation};
 
@@ -36,8 +36,9 @@ const SCOPE_DEP_CODE: &str = "ALD003";
 ///
 /// A path that starts with the name another package under the root has for the
 /// referencing package (`use app_infra::db::Pool;`, `app_infra::db::connect()`)
-/// is resolved against that package's `src/`, when nothing in the file can be
-/// that name (see `UseBindings` and `docs/declarative-rules.md`).
+/// is resolved against that package's library (its `src/`, or the directory of
+/// its `[lib] path`), when nothing in the file can be that name (see
+/// `UseBindings` and `docs/declarative-rules.md`).
 ///
 /// Inline path checking can be disabled per rule with `check-inline = false`.
 ///
@@ -75,13 +76,20 @@ const SCOPE_DEP_CODE: &str = "ALD003";
 ///   whose glob names the module file exactly (`src/infra/mod.rs`) is not
 ///   reached by that line; `a::...` inline paths through the name it binds
 ///   are reached
-/// - Assumes standard `<package>/src/` layout for module-to-file mapping;
-///   `[lib] path` / `[[bin]] path` overrides are ignored
-/// - `self::` / `super::` are resolved only for files under the package's
-///   `src/`, excluding `src/bin/` (each file under `src/bin/`, like `tests/`
-///   and `benches/`, is its own crate root, so there is no single module path
-///   to resolve against); `crate::` paths are unaffected by this and still
-///   map to `<package>/src`
+/// - Maps modules to files by the standard layout, in the directory of the
+///   library's crate root file (`<package>/src/` unless `[lib] path` says
+///   otherwise); the `path` of `[[bin]]`, `[[test]]`, `[[example]]` and
+///   `[[bench]]` and `#[path = ".."]` attributes are ignored. A `[lib] path`
+///   that leaves the package is not followed: its `crate::` paths reach no scope
+/// - `self::` / `super::` are resolved only for files that are modules of the
+///   library, which are the files under the directory of its crate root file
+///   (`src/` by default), excluding `src/bin/` and the build script (each file
+///   under `src/bin/`, like `tests/` and `benches/`, is its own crate root, so
+///   there is no single module path to resolve against). A binary file
+///   resolves `crate::` against the library like any other: `crate::` paths
+///   are unaffected by this. When the library is not in `src/`, the files under
+///   `src/` (`src/main.rs` included) are files of binaries and have no module
+///   path
 pub struct ScopeDepRule {
     config: Arc<DeclarativeConfig>,
 }
@@ -189,12 +197,14 @@ impl<'a> ScopeDepVisitor<'a> {
 /// Converts a `crate::x::y::z` module path to candidate file paths
 /// and returns the scopes that any candidate belongs to.
 ///
-/// `crate_root` is the root-relative directory of the package the referencing
-/// file belongs to ([`FileContext::crate_root`]; empty when it is the
-/// analyzer root). Tries both `<crate_root>/src/x/y/z.rs` and
-/// `<crate_root>/src/x/y/z/mod.rs` to handle the two standard Rust module
-/// layout conventions; scope globs are matched against these root-relative
-/// candidates.
+/// `source` is where the `crate::` paths of the referencing file's library are
+/// looked up: the root-relative source directory of the package the file
+/// belongs to (`src/` of it by default, the directory of the crate root file
+/// when `[lib] path` is written). Tries both `<source dir>/x/y/z.rs` and
+/// `<source dir>/x/y/z/mod.rs` to handle the two standard Rust module layout
+/// conventions; scope globs are matched against these root-relative
+/// candidates. A `source` with no directory (the library is outside the
+/// package, so none of its modules can be seen) resolves to no scope.
 ///
 /// Only handles `crate::` prefixed paths; external crates return an empty
 /// vec. `self::` and `super::` paths are rewritten to a `crate::` path by
@@ -203,10 +213,10 @@ impl<'a> ScopeDepVisitor<'a> {
 /// vec, since it does not have the current module to rewrite against. So does
 /// a path that starts with the name of another package: it is the caller's
 /// ([`resolve_relative_target_scopes`]) to turn it into a `crate::` path of
-/// that package, with the package's own `crate_root`.
+/// that package, with the package's own source directory.
 pub(super) fn resolve_target_scopes<'a>(
     config: &'a DeclarativeConfig,
-    crate_root: &std::path::Path,
+    source: impl Into<SourceAnchor>,
     use_path: &str,
 ) -> Vec<&'a crate::declarative::model::ScopeName> {
     let Some(rest) = use_path.strip_prefix("crate::") else {
@@ -218,12 +228,16 @@ pub(super) fn resolve_target_scopes<'a>(
         return vec![];
     };
 
-    let mut module_dir = crate_root.join(SOURCE_DIR);
+    let source = source.into();
+    let Some(source_dir) = source.source_dir() else {
+        return vec![];
+    };
+    let mut module_dir = source_dir.path().to_path_buf();
     module_dir.extend(parents);
 
     // Try both module layout conventions:
-    //   1. <crate_root>/src/x/y/z.rs        (file-per-module)
-    //   2. <crate_root>/src/x/y/z/mod.rs    (directory-with-mod)
+    //   1. <source dir>/x/y/z.rs        (file-per-module)
+    //   2. <source dir>/x/y/z/mod.rs    (directory-with-mod)
     let candidates = [
         module_dir.join(format!("{last}.rs")),
         module_dir.join(last).join("mod.rs"),
@@ -288,8 +302,9 @@ fn rewrite_relative_path(path: &str, current_module: &[String]) -> Option<String
 ///
 /// - `Anchored`: a path of the package `origin` is in. `crate::`, `self::` and
 ///   `super::` paths are followed relative to `current_module`, inside the
-///   package at `origin.crate_root()` ([`FileContext::crate_root`]).
-///   `self::` and `super::` are rewritten to the equivalent `crate::` path
+///   library of that package: its source directory, `src/` unless `[lib] path`
+///   says otherwise. `self::` and `super::` are rewritten to the equivalent
+///   `crate::` path
 ///   (see [`rewrite_relative_path`]) and resolved exactly as a `crate::` path
 ///   would be (see [`resolve_target_scopes`]); a `super::` that climbs above
 ///   the crate root, or a `self::` / `super::` path with no `current_module`
@@ -318,7 +333,7 @@ pub(super) fn resolve_relative_target_scopes<'a, 'p>(
     let origin = origin.into();
     let path = path.into();
     match path.head() {
-        Head::Anchored => anchored_scopes(config, origin.crate_root(), current_module, path.path()),
+        Head::Anchored => anchored_scopes(config, origin, current_module, path.path()),
         Head::Extern => extern_scopes(config, origin, path.path()),
         Head::Bound => vec![],
         Head::Unseen(by) => {
@@ -331,19 +346,19 @@ pub(super) fn resolve_relative_target_scopes<'a, 'p>(
 /// The scopes of a `crate::`, `self::` or `super::` path.
 fn anchored_scopes<'a>(
     config: &'a DeclarativeConfig,
-    crate_root: &std::path::Path,
+    origin: PathOrigin<'_>,
     current_module: Option<&[String]>,
     path: &str,
 ) -> Vec<&'a crate::declarative::model::ScopeName> {
     if path.starts_with("crate::") {
-        return resolve_target_scopes(config, crate_root, path);
+        return resolve_target_scopes(config, origin.source_dir(), path);
     }
     if is_relative_path(path) {
         let Some(current_module) = current_module else {
             return vec![];
         };
         return match rewrite_relative_path(path, current_module) {
-            Some(rewritten) => resolve_target_scopes(config, crate_root, &rewritten),
+            Some(rewritten) => resolve_target_scopes(config, origin.source_dir(), &rewritten),
             None => vec![],
         };
     }
@@ -363,7 +378,7 @@ fn extern_scopes<'a>(
     };
     match origin.extern_crate(name) {
         ExternLookup::Crate(package) => {
-            resolve_target_scopes(config, package.dir(), &format!("crate::{rest}"))
+            resolve_target_scopes(config, package.source_dir(), &format!("crate::{rest}"))
         }
         ExternLookup::NotADependency | ExternLookup::EditionNotFollowed => vec![],
     }
@@ -1895,6 +1910,144 @@ mod tests {
             DOMAIN_FILE,
             code,
         )
+    }
+
+    // ── a library that is not in `src/` (`[lib] path`) ──
+
+    /// The files of `crates/app`, whose `[lib] path` is `lib_path`: `domain` is
+    /// `domain_glob`, which must not depend on `infra`, `infra_glob`.
+    fn check_app(
+        lib_path: &str,
+        (domain_glob, infra_glob): (&str, &str),
+        path: &str,
+        code: &str,
+    ) -> Vec<Violation> {
+        let app = package_manifest("app", &format!("\n[lib]\npath = \"{lib_path}\"\n"));
+        let packages = link_packages(&[("", VIRTUAL_ROOT), ("crates/app", app.as_str())]);
+        let scopes = vec![
+            scope("domain", &[domain_glob]),
+            scope("infra", &[infra_glob]),
+        ];
+        let deps = vec![deny("no-domain-to-infra", &["infra"])];
+        let config = Arc::new(DeclarativeConfig::new(scopes, vec![], vec![], deps).unwrap());
+        check_cross(&packages, config, path, code)
+    }
+
+    /// `domain` and `infra` are directories of the library of `crates/app`,
+    /// which is `lib/lib.rs`.
+    const LIB_PATH_SCOPES: (&str, &str) = ("crates/app/lib/domain/**", "crates/app/lib/infra/**");
+
+    const LIB_PATH_DOMAIN_FILE: &str = "crates/app/lib/domain/mod.rs";
+
+    /// `crate::` is the library, whose directory is the one of its crate root
+    /// file.
+    #[test]
+    fn crate_path_resolves_under_lib_path() {
+        let violations = check_app(
+            "lib/lib.rs",
+            LIB_PATH_SCOPES,
+            LIB_PATH_DOMAIN_FILE,
+            "use crate::infra::db;",
+        );
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].code, SCOPE_DEP_CODE);
+        assert_eq!(violations[0].location.line, 1);
+    }
+
+    #[test]
+    fn super_and_self_paths_resolve_under_lib_path() {
+        // `lib/domain/mod.rs` is `crate::domain`: its `super` is the crate root.
+        let through_super = check_app(
+            "lib/lib.rs",
+            LIB_PATH_SCOPES,
+            LIB_PATH_DOMAIN_FILE,
+            "use super::infra::db;",
+        );
+        assert_eq!(through_super.len(), 1, "{through_super:#?}");
+
+        // Its `self` stays in `domain`.
+        let through_self = check_app(
+            "lib/lib.rs",
+            LIB_PATH_SCOPES,
+            LIB_PATH_DOMAIN_FILE,
+            "use self::helpers::f;",
+        );
+        assert!(through_self.is_empty(), "{through_self:#?}");
+    }
+
+    /// A file of a binary in `src/` resolves `crate::` against the library, and
+    /// has no module path for `self::` to start from.
+    #[test]
+    fn binary_beside_a_lib_path_resolves_crate_but_not_self() {
+        let code = "use crate::infra::db;\nuse self::infra::db;";
+        let violations = check_app(
+            "lib/lib.rs",
+            ("crates/app/src/**", "crates/app/lib/infra/**"),
+            "crates/app/src/main.rs",
+            code,
+        );
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].location.line, 1);
+    }
+
+    /// A library outside the package has no module to reach: `crate::` paths
+    /// of the package are not looked up in `src/`.
+    #[test]
+    fn library_outside_the_package_reaches_nothing() {
+        let code = "use crate::infra::db;";
+        let scopes = ("crates/app/src/domain/**", "crates/app/src/infra/**");
+        let path = "crates/app/src/domain/a.rs";
+
+        let inside = check_app("src/lib.rs", scopes, path, code);
+        assert_eq!(inside.len(), 1, "{inside:#?}");
+
+        let outside = check_app("../x/lib.rs", scopes, path, code);
+        assert!(outside.is_empty(), "{outside:#?}");
+    }
+
+    /// The package that is referred to by name has its library where its
+    /// `[lib] path` says.
+    #[test]
+    fn dependency_with_a_lib_path_is_reached() {
+        let domain = package_manifest("app-domain", INFRA_DEPENDENCY);
+        let infra = package_manifest("app-infra", "\n[lib]\npath = \"lib/lib.rs\"\n");
+        let packages = link_packages(&[
+            ("", VIRTUAL_ROOT),
+            ("crates/app-domain", domain.as_str()),
+            ("crates/app-infra", infra.as_str()),
+        ]);
+        let config = cross_config(&["crates/app-infra/lib/**"]);
+
+        let violations = check_cross(&packages, config, DOMAIN_FILE, "use app_infra::db::Pool;");
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].code, SCOPE_DEP_CODE);
+    }
+
+    /// A file of a library in `lib/` sees the dependencies of its package.
+    #[test]
+    fn file_under_lib_path_follows_its_dependencies() {
+        let domain = package_manifest(
+            "app-domain",
+            &format!("\n[lib]\npath = \"lib/lib.rs\"\n{INFRA_DEPENDENCY}"),
+        );
+        let infra = package_manifest("app-infra", "");
+        let packages = link_packages(&[
+            ("", VIRTUAL_ROOT),
+            ("crates/app-domain", domain.as_str()),
+            ("crates/app-infra", infra.as_str()),
+        ]);
+
+        let violations = check_cross(
+            &packages,
+            cross_config(WHOLE_INFRA),
+            "crates/app-domain/lib/a.rs",
+            "fn f() { app_infra::db::connect(); }",
+        );
+
+        assert_eq!(violations.len(), 1, "{violations:#?}");
     }
 
     #[test]
