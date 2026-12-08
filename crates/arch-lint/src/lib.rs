@@ -8,7 +8,7 @@
 //!
 //! ```toml
 //! [dev-dependencies]
-//! arch-lint = "0.10"
+//! arch-lint = "0.12"
 //! ```
 //!
 //! ```rust,ignore

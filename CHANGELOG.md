@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-08
+
 ### Changed
 
 - **The scope rules (`[[deny-scope-dep]]` ALD003, `[[layering]]` ALD004) and
@@ -1015,7 +1017,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Allow directives via attributes and inline comments
 - Comprehensive test coverage
 
-[Unreleased]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.10.0...HEAD
+[Unreleased]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.12.0...HEAD
+[0.12.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.11.0...arch-lint-v0.12.0
+[0.11.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.10.0...arch-lint-v0.11.0
 [0.10.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.9.0...arch-lint-v0.10.0
 [0.9.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.8.0...arch-lint-v0.9.0
 [0.8.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.7.0...arch-lint-v0.8.0
