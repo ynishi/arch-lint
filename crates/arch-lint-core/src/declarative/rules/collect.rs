@@ -8,12 +8,12 @@
 //! Path resolution is the one [`ScopeDepRule`](super::ScopeDepRule) (`ALD003`)
 //! uses: `crate::`, `self::` and `super::` paths (the latter two rewritten
 //! relative to the file's module, inline `mod` blocks included, exactly as
-//! `ScopeDepVisitor` does), resolved against the `src/x/y.rs` and
-//! `src/x/y/mod.rs` candidates of the package the file belongs to
-//! ([`FileContext::crate_root`]). A path that starts with the name another
-//! package under the root has for the referencing package
-//! (`use app_infra::db::Pool;`) is resolved against that package's `src/` the
-//! same way. Bare paths of the package's own modules, packages outside the
+//! `ScopeDepVisitor` does), resolved against the `x/y.rs` and `x/y/mod.rs`
+//! candidates in the source directory of the library of the package the file
+//! belongs to (`src/` unless `[lib] path` says otherwise). A path that starts
+//! with the name another package under the root has for the referencing
+//! package (`use app_infra::db::Pool;`) is resolved against that package's
+//! library the same way. Bare paths of the package's own modules, packages outside the
 //! root and `pub use` re-exports are not followed. Unlike `ALD003`, the graph
 //! records every reference regardless of `check_inline` — rules built on the
 //! graph decide what to filter.
@@ -279,7 +279,8 @@ impl PathSink for ScopeEdgeCollector<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        app_packages, make_ctx, make_ctx_in, parse_file, INFRA_DEPENDENCY,
+        app_packages, link_packages, make_ctx, make_ctx_in, package_manifest, parse_file,
+        INFRA_DEPENDENCY,
     };
     use super::*;
     use crate::declarative::model::{GlobPattern, Scope};
@@ -951,6 +952,33 @@ mod tests {
         let mut graph = ScopeGraph::new();
         ScopeEdgeCollector::collect(&config, &ctx, &ast, &mut graph);
         graph
+    }
+
+    /// The `crate::` path of a file of a library in `lib/` is a path of that
+    /// directory, so the graph records the reference between its scopes.
+    #[test]
+    fn site_is_recorded_under_lib_path() {
+        let config = DeclarativeConfig::new(
+            vec![
+                scope("domain", &["crates/app/lib/domain/**"]),
+                scope("infra", &["crates/app/lib/infra/**"]),
+            ],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .expect("valid config");
+        let app = package_manifest("app", "\n[lib]\npath = \"lib/lib.rs\"\n");
+        let packages = link_packages(&[("crates/app", app.as_str())]);
+        let code = "use crate::infra::db::Pool;";
+        let ctx = make_ctx_in(&packages, "crates/app/lib/domain/mod.rs", code);
+        let ast = parse_file(code);
+        let mut graph = ScopeGraph::new();
+        ScopeEdgeCollector::collect(&config, &ctx, &ast, &mut graph);
+
+        let sites = graph.sites(&name("domain"), &name("infra"));
+        assert_eq!(sites.len(), 1, "{sites:#?}");
+        assert_eq!(sites[0].path, "crate::infra::db::Pool");
     }
 
     #[test]

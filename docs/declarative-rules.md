@@ -338,11 +338,16 @@ file belongs to.
 
 - **Scope globs** (`paths`, `exclude`) are relative to the analyzer root,
   whatever the layout.
-- **`crate::`, `self::` and `super::`** resolve against the `src/` of the
+- **`crate::`, `self::` and `super::`** resolve against the library of the
   package the *referencing* file belongs to: the nearest ancestor directory,
   within the analyzer root, whose `Cargo.toml` has a `[package]` table. A
   virtual manifest (`[workspace]` only) is not a package. A file under no
-  package resolves against the analyzer root.
+  package resolves against the analyzer root. The library's modules are looked
+  up in the directory of its crate root file: `src/` (`src/lib.rs`), or, with
+  `[lib] path = "lib/lib.rs"`, `lib/`. A file's `self::` and `super::` start
+  from its module in that library (`lib/domain/mod.rs` is `crate::domain`). A
+  file in the package directory that is named like that directory (`src.rs`) is
+  not under it, so it is no module of the library.
 - **Another package under the analyzer root** is reached by the name the
   referencing package's `Cargo.toml` gives it: its library crate name
   (`[lib] name`, or the package name with `-` turned into `_`), or the key of a
@@ -424,13 +429,29 @@ reported, and so are they as edges of `arch-lint graph`.
 
 Limitations:
 
-- `[lib] path` and `[[bin]] path` overrides are ignored: the source root is
-  always `<package>/src`. `[[test]]`, `[[bin]]` and `[[example]]` `path`
-  overrides are not read either, and code under `#[cfg(test)]` in `src/` does
-  not see `[dev-dependencies]`.
+- `[lib] path` is read; the `path` of `[[bin]]`, `[[test]]`, `[[example]]` and
+  `[[bench]]` is not. A binary under `src/` (`src/main.rs`, `src/bin/*.rs`)
+  resolves `crate::` against the library's source directory, whatever its own
+  modules are; when the library's directory is not `src/`, the files under
+  `src/` (`src/main.rs` included) are taken as files of a binary and their
+  `self::` / `super::` paths are not followed. When the library's root file is
+  in the package directory itself (`[lib] path = "lib.rs"`), files under `src/`
+  other than `src/main.rs` and `src/bin/` are modules of the library
+  (`crate::src::..`). Code under `#[cfg(test)]` in `src/` does not see
+  `[dev-dependencies]`.
+- A build script placed under the library's directory (`build = "src/build.rs"`)
+  is not a module of the library.
+- A `[lib] path` that leaves the package directory is not followed: the package
+  is then taken to have no library, and `crate::` paths in it reach no scope
+  (logged at debug level).
+- Files under `tests/`, `examples/` and `benches/` are tests, examples and
+  benches even when `[lib] path` puts the library's root in one of those
+  directories.
+- Modules placed with a `#[path = "..."]` attribute are looked up where the
+  convention puts them, not where the attribute says.
 - `crate::` in a file under `tests/`, `examples/`, `benches/` or
-  `src/bin/*.rs` — each its own crate — still maps to `<package>/src`;
-  `self::` and `super::` are not resolved there.
+  `src/bin/*.rs` — each its own crate — still maps to the library's source
+  directory; `self::` and `super::` are not resolved there.
 - References to other packages are followed only for packages under the
   analyzer root, by the names the referencing package's own `Cargo.toml`
   declares for the target the file belongs to. A version-only or git
