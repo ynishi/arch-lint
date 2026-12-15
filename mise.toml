@@ -1,0 +1,9 @@
+# The tools of the project site (site/) besides the Rust toolchain, each at the
+# one version the repository uses. `mise install` at the root installs them,
+# and CI installs the same set with jdx/mise-action. Only [tools] and
+# min_version here: no [env], templates or hooks, so the file needs no trust.
+min_version = "2026.9.12"
+
+[tools]
+go = "1.23.1"        # Hugo fetches the site's theme, a Hugo module, with Go
+hugo = "0.171.0"     # since 0.170 every Hugo build is what "extended" was

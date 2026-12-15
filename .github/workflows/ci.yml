@@ -101,3 +101,15 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories licenses sources
+
+  site:
+    # The project site builds: the pages in site/content, and a page for each
+    # file in docs/ (site/README.md). Publishing is the separate, manual
+    # `pages` workflow.
+    name: site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Go and Hugo, at the versions in mise.toml.
+      - uses: jdx/mise-action@v5
+      - run: make site-build

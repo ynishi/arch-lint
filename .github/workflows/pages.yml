@@ -1,0 +1,51 @@
+# Publishes the project site (site/) to GitHub Pages. It runs only when a
+# person starts it, and only from `main`: publishing is a person's decision, so
+# a merge does not publish. The `github-pages` environment holds the required
+# reviewers and the deployment branches (set in the repository's settings).
+# The build is the `site-build` target of the Makefile, the same one the `site`
+# job of the CI workflow runs.
+
+name: pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # Go and Hugo, at the versions in mise.toml.
+      - uses: jdx/mise-action@v5
+      - id: pages
+        uses: actions/configure-pages@v6
+      - name: Build the site
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: make site-build BASE_URL="$BASE_URL/"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/public
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

@@ -1,0 +1,82 @@
+# The project site of arch-lint. Built with Hugo and the Hextra theme (a Hugo
+# module). The Hugo and Go versions are in mise.toml at the root; the Hextra
+# version is in go.mod. `make site-serve` and `make site-build` run it.
+
+# For a local build. CI passes the real address with --baseURL (see the
+# `site-build` target in the Makefile); the repository's Pages setting owns it.
+baseURL: https://ynishi.github.io/arch-lint/
+title: arch-lint
+locale: en
+defaultContentLanguage: en
+
+module:
+  imports:
+    - path: github.com/imfing/hextra
+  mounts:
+    # A mount of a component takes the place of its default, so the site's own
+    # assets are named too.
+    - source: assets
+      target: assets
+    # The guides and references in docs/ at the root of the repository. They
+    # are written once, there, and read on GitHub as they are; the content
+    # adapter content/docs/_content.gotmpl turns each into a page of the site.
+    - source: ../docs
+      target: assets/repo-docs
+      files: ["*.md"]
+    # The pictures in docs/img, which the README shows too.
+    - source: ../docs/img
+      target: static/img
+
+markup:
+  goldmark:
+    renderer:
+      # Hextra's `steps` shortcode and the home page layout write HTML.
+      unsafe: true
+  highlight:
+    noClasses: false
+
+menu:
+  main:
+    - identifier: docs
+      name: Docs
+      pageRef: /docs
+      weight: 1
+    - identifier: rules
+      name: Rules
+      pageRef: /docs/rules
+      weight: 2
+    # The one place that holds the address of the API reference. Content links
+    # to it with the `reference-url` shortcode.
+    - identifier: reference
+      name: API
+      url: https://docs.rs/arch-lint/latest/arch_lint/
+      weight: 3
+    - identifier: search
+      name: Search
+      weight: 4
+      params:
+        type: search
+    - identifier: github
+      name: GitHub
+      weight: 5
+      url: https://github.com/ynishi/arch-lint
+      params:
+        icon: github
+
+params:
+  navbar:
+    displayTitle: true
+    displayLogo: false
+  page:
+    width: normal
+  footer:
+    displayCopyright: false
+    displayPoweredBy: true
+  search:
+    enable: true
+    type: flexsearch
+  # "Edit this page" opens the file the page is made from. The pages made from
+  # docs/ set their own address (content/docs/_content.gotmpl).
+  editURL:
+    enable: true
+    base: https://github.com/ynishi/arch-lint/edit/main/site/content

@@ -1,4 +1,4 @@
-.PHONY: all build check test clippy fmt doc clean install publish publish-dry-run schema schema-check doc-pins
+.PHONY: all build check test clippy fmt doc clean install publish publish-dry-run schema schema-check doc-pins site-serve site-build
 
 # Default target
 all: check test
@@ -112,6 +112,19 @@ endif
 	$(MAKE) doc-pins
 	@echo "Version bumped to $(VERSION). Don't forget to commit!"
 
+# The project site (site/, Hugo and the Hextra theme). The tool versions are
+# in mise.toml; site/README.md says where the pages come from.
+# Go runs the declared toolchain rather than downloading another.
+site-serve:
+	cd site && GOTOOLCHAIN=local HUGO_ENVIRONMENT=development hugo server --buildDrafts
+
+# Build the site into site/public. The one way to make the site's output: the
+# `site` job of CI and the `pages` workflow both run it, and differ only in
+# BASE_URL. Hextra lets search engines index the pages only in the production
+# environment, so it is set here rather than left to the caller's environment.
+site-build:
+	cd site && GOTOOLCHAIN=local HUGO_ENVIRONMENT=production hugo --gc --minify $(if $(BASE_URL),--baseURL "$(BASE_URL)")
+
 # Show help
 help:
 	@echo "Available targets:"
@@ -132,4 +145,6 @@ help:
 	@echo "  publish        - Publish all crates to crates.io"
 	@echo "  bump-version   - Bump version (VERSION=x.y.z required)"
 	@echo "  doc-pins       - Move docs' release-tag pins to the workspace version"
+	@echo "  site-serve     - Serve the project site locally (site/README.md)"
+	@echo "  site-build     - Build the project site into site/public"
 	@echo "  help           - Show this help"

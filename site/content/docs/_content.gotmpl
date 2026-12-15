@@ -1,0 +1,53 @@
+{{- /*
+  The pages made from docs/ at the root of the repository (mounted at
+  assets/repo-docs in hugo.yaml). docs/ is the one place these guides and
+  references are written; they are read on GitHub as they are, so this adapter
+  changes only what the site needs:
+
+  - the title is the file's first `# ` heading, which is taken out of the body;
+  - the sentence "[Back to README](../README.md)." goes, since the site has its
+    own navigation;
+  - a link out of docs/ (`../CONTRIBUTING.md`) points to the file on GitHub;
+  - then a link to another file in docs/ (`cli.md#github-actions`) points to
+    its page (`../cli/#github-actions`).
+
+  `$order` sets the order in the sidebar. A file it does not name still gets a
+  page, after the others. A file it names that is gone fails the build.
+*/ -}}
+{{- $repo := "https://github.com/ynishi/arch-lint" -}}
+{{- $order := slice "declarative-rules" "rules" "configuration" "suppression" "cli" "sdk" "tree-sitter-engine" -}}
+
+{{- range $order -}}
+  {{- if not (resources.Get (printf "repo-docs/%s.md" .)) -}}
+    {{- errorf "content/docs/_content.gotmpl: docs/%s.md is in $order but not in docs/" . -}}
+  {{- end -}}
+{{- end -}}
+
+{{- range resources.Match "repo-docs/*.md" -}}
+  {{- $name := path.BaseName .Name -}}
+  {{- $text := .Content -}}
+
+  {{- $title := index (findRESubmatch `(?m)^# (.+)$` $text 1) 0 -}}
+  {{- if not $title -}}
+    {{- errorf "content/docs/_content.gotmpl: docs/%s.md has no `# ` heading to take the title from" $name -}}
+  {{- end -}}
+  {{- $title = index $title 1 -}}
+
+  {{- $body := replaceRE `(?m)\A(?s:.*?)^# .+\n` "" $text 1 -}}
+  {{- $body = replaceRE ` ?\[Back to README\]\(\.\./README\.md\)\.?` "" $body -}}
+  {{- $body = replaceRE `\]\(\.\./([^)]+)\)` (printf "](%s/blob/main/${1})" $repo) $body -}}
+  {{- $body = replaceRE `\]\(([A-Za-z0-9_-]+)\.md(#[^)]*)?\)` "](../${1}/${2})" $body -}}
+
+  {{- $weight := 100 -}}
+  {{- range $i, $n := $order -}}
+    {{- if eq $n $name -}}{{- $weight = add 10 $i -}}{{- end -}}
+  {{- end -}}
+
+  {{- $.AddPage (dict
+    "path" $name
+    "title" $title
+    "weight" $weight
+    "content" (dict "mediaType" "text/markdown" "value" $body)
+    "params" (dict "editURL" (printf "%s/edit/main/docs/%s.md" $repo $name))
+  ) -}}
+{{- end -}}
