@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The crates' `homepage` is now the project site, https://ynishi.github.io/arch-lint/ (#43).**
+  crates.io and docs.rs link to the site instead of the repository; the
+  repository stays linked as `repository`.
+
 ## [0.12.0] - 2026-12-08
 
 ### Changed
