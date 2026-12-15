@@ -1,0 +1,9 @@
+# Hugo output and caches
+public/
+resources/_gen/
+.hugo_build.lock
+
+# Vale packages are fetched by `vale sync`; the config style is tracked.
+.vale/styles/*
+!.vale/styles/config/
+.vale/styles/.vale-config/

@@ -1,0 +1,16 @@
+/*
+  The look of the site: Hextra's white default, with a blue accent.
+  Hextra builds its colors from these hue, saturation and lightness values.
+  Light: about #2563eb. Dark: about #60a5fa.
+*/
+:root {
+  --primary-hue: 221deg;
+  --primary-saturation: 83%;
+  --primary-lightness: 53%;
+}
+
+.dark {
+  --primary-hue: 213deg;
+  --primary-saturation: 94%;
+  --primary-lightness: 68%;
+}

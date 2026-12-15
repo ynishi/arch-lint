@@ -1,0 +1,14 @@
+{{- /*
+  The address of the reference (docs.rs). It is read from the menu entry with
+  the identifier "reference" in hugo.yaml, the one place that holds it. Use it
+  as the target of a Markdown link: [the manual]({{< reference-url >}})
+  The build fails when the entry is missing, so no link points nowhere.
+*/ -}}
+{{- $url := "" -}}
+{{- range site.Menus.main -}}
+  {{- if eq .Identifier "reference" -}}{{- $url = .URL -}}{{- end -}}
+{{- end -}}
+{{- if not $url -}}
+  {{- errorf "reference-url: hugo.yaml has no main menu entry with the identifier %q and a url (used in %s)" "reference" .Position -}}
+{{- end -}}
+{{- $url -}}
