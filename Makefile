@@ -128,9 +128,15 @@ site-build:
 # Vale on every Markdown file of site/ that Git tracks or would track (a new
 # page not yet added included): the pages written in site/content, WRITING.md
 # and README.md. The pages made from docs/ are not among them. `.vale.ini`
-# says how each is read; WRITING.md has the rules.
+# says how each is read; WRITING.md has the rules. Vale itself exits non-zero
+# only on an error, so the recipe also fails when Vale prints any alert: a
+# warning stops the gate too.
 site-lint:
-	cd site && vale sync && vale $$(git ls-files --cached --others --exclude-standard -- '*.md')
+	cd site && vale sync && \
+	  out=$$(vale --output=line $$(git ls-files --cached --others --exclude-standard -- '*.md')); \
+	  status=$$?; \
+	  if [ -n "$$out" ]; then printf '%s\n' "$$out"; fi; \
+	  [ $$status -eq 0 ] && [ -z "$$out" ] && echo "vale: no alerts"
 
 # The site's gate: it builds, and its words pass Vale. The `site` job of CI
 # runs it.
