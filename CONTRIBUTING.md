@@ -136,8 +136,9 @@ copy is the one nobody updates.
 The project site (`site/`, published to GitHub Pages) shows the files in
 `docs/` as pages, so they are still written once, in `docs/`. The site's own
 pages are the home page and Getting started. [`site/README.md`](site/README.md)
-says how the pages are made and how to build them (`make site-build`, which the
-`site` job of CI runs). Publishing is a manual workflow that only a maintainer
+says how the pages are made and how to check them: `make site-check` builds the
+site and runs Vale on its own pages, with the rules in
+[`site/WRITING.md`](site/WRITING.md); the `site` job of CI runs it. Publishing is a manual workflow that only a maintainer
 starts.
 
 `CHANGELOG.md` is kept by hand under `[Unreleased]`, one entry per user-visible

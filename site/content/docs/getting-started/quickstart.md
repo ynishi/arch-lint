@@ -53,7 +53,7 @@ Run:
 cargo arch-lint check
 ```
 
-This prints the same violations without going through `cargo test`. It exits with `1` when it finds a violation at or above the `fail_on` level of `arch-lint.toml` (`error` by default), and `0` otherwise.
+This prints the same violations without going through `cargo test`. It exits with `1` when it finds a violation at the `fail_on` level of `arch-lint.toml` or higher (`error` by default), and `0` otherwise.
 
 {{% /steps %}}
 

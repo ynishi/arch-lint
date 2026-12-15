@@ -15,7 +15,7 @@ layout: hextra-home
 
 <div class="hx:mb-12">
 {{< hextra/hero-subtitle >}}
-  arch-lint is an architecture linter for Rust projects. Declare layers, scopes and dependency rules in `arch-lint.toml`, with no Rust code. The rules run inside `cargo test`, from the `cargo arch-lint` command, or in CI. A second engine checks layers in other languages, Kotlin first.
+  arch-lint is an architecture linter for Rust projects. Declare layers, scopes, and dependency rules in `arch-lint.toml`, with no Rust code. The rules run inside `cargo test`, from the `cargo arch-lint` command, or in CI. A second engine checks layers in other languages, Kotlin first.
 {{< /hextra/hero-subtitle >}}
 </div>
 
@@ -38,7 +38,7 @@ The [install page](docs/getting-started/install) lists the other ways: prebuilt 
 {{< hextra/feature-grid >}}
   {{< hextra/feature-card
     title="Rules in TOML"
-    subtitle="Declare scopes, then the checks between them: layering, independent features, cycles, allow-lists, naming and attributes. No Rust code is needed."
+    subtitle="Declare scopes, then the checks between them: layering, independent features, cycles, allow-lists, naming, and attributes. You need no Rust code."
     link="docs/declarative-rules"
   >}}
   {{< hextra/feature-card

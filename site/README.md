@@ -1,12 +1,12 @@
 # The arch-lint site
 
-This is the source of the project site. It uses Hugo, with the Hextra theme as a Hugo module.
+This is the source of the project site. It uses Hugo, with the Hextra theme as a Hugo module. The rules for writing its pages are in [WRITING.md](WRITING.md).
 
 ## Where the pages come from
 
-- The home page and Getting started are written here, in `content/`.
-- The other pages under Docs are the files in `docs/` at the root of the repository. They are written once, there, and read on GitHub as they are. The content adapter `content/docs/_content.gotmpl` makes a page of each and says what it changes on the way (the title, links between files, links out of `docs/`). A new file in `docs/` gets a page with no change here; add its name to `$order` in the adapter to place it in the sidebar.
-- `docs/img/` is served at `img/`, so the home page shows the same picture as the README.
+- You write the home page and Getting started here, in `content/`.
+- The other pages under Docs are the files in `docs/` at the root of the repository. You write them once, there, and GitHub shows them as they are. The content adapter `content/docs/_content.gotmpl` makes a page of each and says what it changes on the way (the title, links between files, links out of `docs/`). A new file in `docs/` gets a page with no change here; add its name to `$order` in the adapter to place it in the sidebar.
+- The site serves `docs/img/` at `img/`, so the home page shows the same picture as the README.
 
 Do not copy text from `docs/` or the README into `content/`. Link to the page instead.
 
@@ -21,7 +21,9 @@ Run these from the root of the repository.
 | Command | What it does |
 |---|---|
 | `make site-serve` | Serves the site on this machine, with live reload. |
-| `make site-build` | Builds the site into `site/public`. The `site` job of the CI workflow runs it. |
+| `make site-build` | Builds the site into `site/public`. |
+| `make site-lint` | Runs `vale sync`, then Vale on every Markdown file in `site/`. The pages made from `docs/` are not checked. |
+| `make site-check` | Runs `site-build` and `site-lint`. The `site` job of the CI workflow runs it. Run it before you commit a change to the site. |
 
 `make site-build BASE_URL=<address>` builds for another address. The deploy uses this.
 

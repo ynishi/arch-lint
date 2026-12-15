@@ -1,4 +1,4 @@
-.PHONY: all build check test clippy fmt doc clean install publish publish-dry-run schema schema-check doc-pins site-serve site-build
+.PHONY: all build check test clippy fmt doc clean install publish publish-dry-run schema schema-check doc-pins site-serve site-build site-lint site-check
 
 # Default target
 all: check test
@@ -118,12 +118,23 @@ endif
 site-serve:
 	cd site && GOTOOLCHAIN=local HUGO_ENVIRONMENT=development hugo server --buildDrafts
 
-# Build the site into site/public. The one way to make the site's output: the
-# `site` job of CI and the `pages` workflow both run it, and differ only in
+# Build the site into site/public. The one way to make the site's output:
+# `site-check` and the `pages` workflow both run it, and differ only in
 # BASE_URL. Hextra lets search engines index the pages only in the production
 # environment, so it is set here rather than left to the caller's environment.
 site-build:
 	cd site && GOTOOLCHAIN=local HUGO_ENVIRONMENT=production hugo --gc --minify $(if $(BASE_URL),--baseURL "$(BASE_URL)")
+
+# Vale on every Markdown file of site/ that Git tracks or would track (a new
+# page not yet added included): the pages written in site/content, WRITING.md
+# and README.md. The pages made from docs/ are not among them. `.vale.ini`
+# says how each is read; WRITING.md has the rules.
+site-lint:
+	cd site && vale sync && vale $$(git ls-files --cached --others --exclude-standard -- '*.md')
+
+# The site's gate: it builds, and its words pass Vale. The `site` job of CI
+# runs it.
+site-check: site-build site-lint
 
 # Show help
 help:
@@ -147,4 +158,6 @@ help:
 	@echo "  doc-pins       - Move docs' release-tag pins to the workspace version"
 	@echo "  site-serve     - Serve the project site locally (site/README.md)"
 	@echo "  site-build     - Build the project site into site/public"
+	@echo "  site-lint      - Run Vale on the site's own pages (site/WRITING.md)"
+	@echo "  site-check     - site-build and site-lint, as the CI site job runs them"
 	@echo "  help           - Show this help"

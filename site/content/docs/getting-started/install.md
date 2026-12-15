@@ -47,7 +47,7 @@ The command prints its version. If your shell cannot find `arch-lint`, add Cargo
 
 ## In CI and in Git hooks
 
-arch-lint ships a GitHub Action, which installs the command and uploads SARIF to code scanning, and a pre-commit hook. Pin both to a release tag. The [CLI and CI](../../cli/#github-actions) page has the setup for each.
+arch-lint ships a GitHub Action, which installs the command and uploads SARIF to code scanning, and a pre-commit hook. Pin both to a release tag. The [GitHub Actions section](../../cli/#github-actions) of the command reference has the setup for each.
 
 ## Next step
 

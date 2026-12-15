@@ -7,3 +7,4 @@ min_version = "2026.9.12"
 [tools]
 go = "1.23.1"        # Hugo fetches the site's theme, a Hugo module, with Go
 hugo = "0.171.0"     # since 0.170 every Hugo build is what "extended" was
+vale = "3.29.0"      # checks the words of the site's own pages (site/WRITING.md)
