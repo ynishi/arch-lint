@@ -8,6 +8,9 @@ Architecture linter for Rust projects and cross-language layer enforcement.
 
 ![cargo arch-lint check output](docs/img/check.svg)
 
+Documentation site: [ynishi.github.io/arch-lint](https://ynishi.github.io/arch-lint/)
+(guides, the rule reference, and search).
+
 ## What it is
 
 arch-lint catches the architectural mistake a PR review already caught once,
@@ -132,6 +135,8 @@ arch-lint is designed to work as a guardrail for AI-generated code. Since `check
 The goal: the AI learns from the same rule set that humans follow, and neither needs to remember past review feedback.
 
 ## Documentation
+
+The same pages are on the [project site](https://ynishi.github.io/arch-lint/), with search.
 
 - [docs/declarative-rules.md](docs/declarative-rules.md) — scopes, layering, naming, attributes, cycles, independence, and allow-lists, all declared in `arch-lint.toml`.
 - [docs/rules.md](docs/rules.md) — the built-in rule reference (AL001-AL013), their options, and presets.

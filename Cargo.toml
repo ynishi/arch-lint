@@ -16,7 +16,7 @@ rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 authors = ["Yutaka Nishimura"]
 repository = "https://github.com/ynishi/arch-lint"
-homepage = "https://github.com/ynishi/arch-lint"
+homepage = "https://ynishi.github.io/arch-lint/"
 keywords = ["lint", "architecture", "static-analysis", "syn"]
 categories = ["development-tools", "command-line-utilities"]
 
