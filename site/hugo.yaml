@@ -41,24 +41,28 @@ menu:
       name: Docs
       pageRef: /docs
       weight: 1
+    - identifier: philosophy
+      name: Philosophy
+      pageRef: /docs/concepts/philosophy
+      weight: 2
     - identifier: rules
       name: Rules
       pageRef: /docs/rules
-      weight: 2
+      weight: 3
     # The one place that holds the address of the API reference. Content links
     # to it with the `reference-url` shortcode.
     - identifier: reference
       name: API
       url: https://docs.rs/arch-lint/latest/arch_lint/
-      weight: 3
+      weight: 4
     - identifier: search
       name: Search
-      weight: 4
+      weight: 5
       params:
         type: search
     - identifier: github
       name: GitHub
-      weight: 5
+      weight: 6
       url: https://github.com/ynishi/arch-lint
       params:
         icon: github
