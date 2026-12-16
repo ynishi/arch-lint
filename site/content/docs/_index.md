@@ -8,6 +8,7 @@ Start here to install arch-lint and run it on a project. The pages after Getting
 {{< cards >}}
   {{< card link="getting-started/install" title="Install" subtitle="Get the `arch-lint` and `cargo arch-lint` commands." >}}
   {{< card link="getting-started/quickstart" title="Quickstart" subtitle="Add arch-lint to a project and see a rule fail a test." >}}
+  {{< card link="concepts/philosophy" title="Philosophy" subtitle="Why arch-lint works the way it does, and who it does not fit." >}}
   {{< card link="declarative-rules" title="Declarative rules" subtitle="Scopes, layering, naming, attributes, cycles, independence and allow-lists, all in `arch-lint.toml`." >}}
   {{< card link="rules" title="Rule reference" subtitle="Every built-in and declarative rule, its options and the presets." >}}
   {{< card link="configuration" title="Configuration" subtitle="The structure of `arch-lint.toml`, analyzer options and the JSON Schema." >}}
