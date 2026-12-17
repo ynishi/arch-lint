@@ -1,6 +1,6 @@
 # Rule Reference
 
-Built-in rules (AL001-AL013), declarative rules (ALD001-ALD011), and presets. [Back to README](../README.md).
+Built-in rules (AL001-AL015), declarative rules (ALD001-ALD011), and presets. [Back to README](../README.md).
 
 ## Available Rules
 
@@ -8,7 +8,7 @@ Built-in rules (AL001-AL013), declarative rules (ALD001-ALD011), and presets. [B
 |------|------|-------------|---------|
 | AL001 | `no-unwrap-expect` | Forbids `.unwrap()` and `.expect()` in production code | Error |
 | AL002 | `no-sync-io` | Forbids blocking I/O operations | Error |
-| AL003 | `no-error-swallowing` | Forbids catching errors with only logging | Error |
+| AL003 | `no-error-swallowing` | Forbids catching errors without propagating or handling them | Error |
 | AL004 | `handler-complexity` | Limits handler function complexity | Warning |
 | AL005 | `require-thiserror` | Requires `thiserror` derive for error types | Error |
 | AL006 | `require-tracing` | Requires `tracing` crate instead of `log` crate | Warning |
@@ -18,6 +18,8 @@ Built-in rules (AL001-AL013), declarative rules (ALD001-ALD011), and presets. [B
 | AL011 | `no-panic-in-lib` | Forbids panic macros in library code | Error |
 | AL012 | `require-doc-comments` | Requires documentation comments on public items | Warning |
 | AL013 | `no-silent-result-drop` | Forbids silently discarding `Result` error information | Warning |
+| AL014 | `no-blanket-allow` | Forbids a crate- or module-wide `#![allow(..)]` of a broad lint | Warning |
+| AL015 | `no-block-on-in-async` | Forbids `block_on` inside async code | Warning |
 
 Declarative rules defined in `arch-lint.toml` (see [Declarative Rules](declarative-rules.md)):
 
@@ -89,7 +91,8 @@ severity = "error"
 
 #### AL003: no-error-swallowing
 
-Detects error handling that only logs without propagation.
+Detects error handling that only logs without propagation, and handlers that do
+nothing with the error.
 
 ```rust
 // BAD
@@ -98,12 +101,42 @@ if let Err(e) = do_something() {
     // Error is swallowed!
 }
 
+// BAD: the error is caught and ignored
+match do_something() {
+    Ok(v) => v,
+    Err(_) => {}
+}
+if let Err(_) = do_something() {}
+
 // GOOD
 do_something().map_err(|e| {
     tracing::error!("Failed: {}", e);
     e
 })?;
 ```
+
+An empty handler is a block with nothing in it, `()`, or a block holding only
+`()`. It is reported when it catches every error: `Err(_)`, `Err(..)` and
+`Err(e)` (a lowercase or `_`-prefixed binding), without a guard. A handler that
+picks the one error it ignores says so in the code and is not reported:
+
+```rust
+// Not reported: these ignore one named error
+match rx.try_recv() {
+    Ok(msg) => handle(msg),
+    Err(TryRecvError::Empty) => {}
+    Err(e) => return Err(e.into()),
+}
+match std::fs::remove_file(path) {
+    Ok(()) => {}
+    Err(e) if e.kind() == ErrorKind::NotFound => {}
+    Err(e) => return Err(e.into()),
+}
+```
+
+The rule does not look at `if let .. && ..` chains, `while let Err(_) = ..`, or
+anything inside a macro invocation. An empty handler that is meant to stay can
+carry an allow comment with its reason, or go into the baseline.
 
 **Configuration:**
 ```toml
@@ -380,8 +413,108 @@ if let Err(e) = save(&data) {
 allow_in_tests = true        # Allow in test code (default: true; `strict` sets false)
 allow_ok = false             # Allow `.ok()` conversion (default: false)
 allow_let_underscore = false # Allow `let _ = result` (default: false)
+allow_unwrap_or = false      # Allow `.unwrap_or()`, `.unwrap_or_default()`, `.unwrap_or_else()` (default: false)
 severity = "warning"
 ```
+
+The rule matches method names and cannot tell an `Option` from a `Result`, so
+`name.unwrap_or("untitled")` on an `Option` is reported too. Setting
+`allow_unwrap_or` to `true` is the way to accept those: it also stops the rule
+from reporting `unwrap_or*` on a `Result`, and it leaves `.ok()` and
+`let _ = ...` to `allow_ok` and `allow_let_underscore`.
+
+#### AL014: no-blanket-allow
+
+Detects a crate- or module-wide `#![allow(..)]` that names a broad lint. One
+line at the top of a file turns the lint off for everything in it, including
+code added later. Clippy's `allow_attributes` does not cover it, because it only
+looks at outer attributes.
+
+```rust
+// BAD: one violation per broad lint, at its place in the attribute
+#![allow(dead_code, unused)]
+#![allow(clippy::all)]
+
+// GOOD: a narrow lint is a decision about one lint
+#![allow(clippy::module_name_repetitions)]
+
+// GOOD: the lint is allowed on the one item that needs it
+#[allow(dead_code)]
+fn kept_for_the_next_release() {}
+```
+
+An inner `#![allow(..)]` at the top of a file covers the crate when the file is
+the crate root and the module otherwise, so both are reported. The rule does not
+look at `#![expect(..)]`, `#![cfg_attr(.., allow(..))]`, an outer `#[allow(..)]`,
+or an inner attribute inside `mod x { .. }`; the last has the scope of an outer
+`#[allow(..)]` on the module.
+
+`lints` replaces the default list, it does not add to it. With
+`lints = ["dead_code"]` only `dead_code` is reported.
+
+**Configuration:**
+```toml
+[rules.no-blanket-allow]
+lints = ["warnings", "unused", "dead_code", "clippy::all", "clippy::pedantic"]
+allow_in_tests = true  # Skip test files (default: true; `strict` sets false)
+severity = "warning"
+```
+
+The rule reads the attributes at the top of a file, so there is no item for
+`#[arch_lint::allow(..)]` to sit on. Use a comment, on the line of the lint name
+or on the line of the attribute, or `exclude_files`. A comment above an
+attribute that rustfmt split over several lines covers every lint in it:
+
+```rust
+// arch-lint: allow(no-blanket-allow) reason="generated bindings"
+#![allow(dead_code, unused)]
+```
+
+#### AL015: no-block-on-in-async
+
+Detects a call named `block_on` in code that runs on an async task: the body of
+an `async fn`, an `async { .. }` or `async move { .. }` block, and an `async`
+closure. It blocks the executor's thread, and with Tokio it panics ("Cannot
+start a runtime from within a runtime").
+
+```rust
+// BAD: a path call and a method call
+pub async fn refresh() {
+    futures::executor::block_on(load());
+    tokio::runtime::Handle::current().block_on(load());
+}
+
+// GOOD
+pub async fn refresh() {
+    load().await;
+}
+
+// GOOD: a thread meant for blocking
+pub async fn refresh(handle: Handle) {
+    tokio::task::spawn_blocking(move || handle.block_on(load())).await;
+}
+```
+
+The rule goes by the name, so a method of your own called `block_on` is
+reported too. It does not report:
+
+- a closure that is not `async`, which is what `spawn_blocking(move || ..)` and
+  `thread::spawn(|| ..)` take. A closure called on the spot inside an async
+  function is missed with them;
+- a nested `fn` that is not `async`, or an item written inside an `async fn`;
+- anything inside a macro invocation, such as `tokio::select!` and `join!`.
+
+**Configuration:**
+```toml
+[rules.no-block-on-in-async]
+allow_in_tests = true  # Allow in test code (default: true; `strict` sets false)
+severity = "warning"
+```
+
+Suppress it with `#[arch_lint::allow(no_block_on_in_async)]` on the function,
+the `impl` block or the module, or with an `// arch-lint: allow(no-block-on-in-async)`
+comment. On a method of an `impl` block or a default method of a trait, the
+attribute goes on the method; one on the `trait` itself is not read.
 
 
 ## Presets
@@ -391,7 +524,7 @@ Use presets for quick configuration:
 | Preset | Rules | Description |
 |--------|-------|-------------|
 | `recommended` | AL001, AL002, AL003, AL005, AL006, AL007, AL013 | Sensible defaults |
-| `strict` | All rules (AL001-AL013), no test exceptions, `.expect()` and `.ok()` forbidden | Maximum safety |
+| `strict` | All rules (AL001-AL015), no test exceptions, `.expect()` and `.ok()` forbidden; AL014 and AL015 run only here | Maximum safety |
 | `minimal` | AL001 (relaxed, `.expect()` allowed) | Gradual adoption |
 
 Declarative rules from `arch-lint.toml` always run in addition to the preset.

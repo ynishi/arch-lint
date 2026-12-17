@@ -1013,9 +1013,106 @@
           },
           "type": "object"
         },
+        "no-blanket-allow": {
+          "additionalProperties": false,
+          "description": "AL014 — Forbids a crate- or module-wide #![allow(..)] of a broad lint",
+          "properties": {
+            "allow_in_tests": {
+              "default": null,
+              "description": "Skip test files, such as `tests/common/mod.rs`.\nDefault: `true` under `recommended` and `minimal`, `false` under `strict`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "enabled": {
+              "default": null,
+              "description": "Whether this rule runs at all (default: `true`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "exclude_files": {
+              "default": [],
+              "description": "Glob patterns (relative to the analyzer root) for files this rule skips.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "lints": {
+              "default": null,
+              "description": "The lints that count as broad. Replaces the default list; it does not add\nto it.\nDefault: `warnings`, `unused`, `dead_code`, `clippy::all` and\n`clippy::pedantic`, under every preset.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "severity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Severity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Severity override for this rule. When unset, the rule's own default\nseverity applies."
+            }
+          },
+          "type": "object"
+        },
+        "no-block-on-in-async": {
+          "additionalProperties": false,
+          "description": "AL015 — Forbids block_on inside async code",
+          "properties": {
+            "allow_in_tests": {
+              "default": null,
+              "description": "Allow `block_on` inside `#[cfg(test)]` code.\nDefault: `true` under `recommended` and `minimal`, `false` under `strict`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "enabled": {
+              "default": null,
+              "description": "Whether this rule runs at all (default: `true`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "exclude_files": {
+              "default": [],
+              "description": "Glob patterns (relative to the analyzer root) for files this rule skips.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "severity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Severity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Severity override for this rule. When unset, the rule's own default\nseverity applies."
+            }
+          },
+          "type": "object"
+        },
         "no-error-swallowing": {
           "additionalProperties": false,
-          "description": "AL003 — Forbids catching errors with only logging (no propagation)",
+          "description": "AL003 — Forbids catching errors without propagating or handling them",
           "properties": {
             "enabled": {
               "default": null,
@@ -1114,6 +1211,14 @@
             "allow_ok": {
               "default": null,
               "description": "Allow discarding the error through `.ok()`.\nDefault: `false`, under every preset.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "allow_unwrap_or": {
+              "default": null,
+              "description": "Allow `.unwrap_or()`, `.unwrap_or_default()` and `.unwrap_or_else()`.\nThe rule cannot tell an `Option` from a `Result`, so this is the option\nfor code that falls back on an `Option`; when on, a `Result`'s\n`unwrap_or*` is not reported either.\nDefault: `false`, under every preset.",
               "type": [
                 "boolean",
                 "null"

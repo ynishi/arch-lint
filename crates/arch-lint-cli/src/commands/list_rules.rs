@@ -121,7 +121,7 @@ fn print_table() {
 
     println!("\nPresets:");
     println!("  recommended  - AL001, AL002, AL003, AL005, AL006, AL007, AL013 (default)");
-    println!("  strict       - All rules (AL001-AL013) with stricter settings");
+    println!("  strict       - All rules (AL001-AL015) with stricter settings");
     println!("  minimal      - AL001 only (for gradual adoption)");
 
     println!("\nDeclarative rules (loaded from arch-lint.toml, run alongside the preset):\n");

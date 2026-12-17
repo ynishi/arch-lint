@@ -5,15 +5,17 @@
 //! per-rule options in `[rules.<name>]` of `arch-lint.toml`.
 
 use crate::options::{
-    parse_options, AsyncTraitSendCheckOptions, HandlerComplexityOptions, NoErrorSwallowingOptions,
-    NoPanicInLibOptions, NoSilentResultDropOptions, NoSyncIoOptions, NoUnwrapExpectOptions,
-    PreferFromOverIntoOptions, RequireDocCommentsOptions, RequireThiserrorOptions,
-    RequireTracingOptions, RuleOptionsError, TracingEnvInitOptions,
+    parse_options, AsyncTraitSendCheckOptions, HandlerComplexityOptions, NoBlanketAllowOptions,
+    NoBlockOnInAsyncOptions, NoErrorSwallowingOptions, NoPanicInLibOptions,
+    NoSilentResultDropOptions, NoSyncIoOptions, NoUnwrapExpectOptions, PreferFromOverIntoOptions,
+    RequireDocCommentsOptions, RequireThiserrorOptions, RequireTracingOptions, RuleOptionsError,
+    TracingEnvInitOptions,
 };
 use crate::{
-    AsyncTraitSendCheck, HandlerComplexity, HandlerComplexityConfig, NoErrorSwallowing,
-    NoPanicInLib, NoSilentResultDrop, NoSyncIo, NoUnwrapExpect, PreferFromOverInto,
-    RequireDocComments, RequireThiserror, RequireTracing, TracingEnvInit,
+    AsyncTraitSendCheck, HandlerComplexity, HandlerComplexityConfig, NoBlanketAllow,
+    NoBlockOnInAsync, NoErrorSwallowing, NoPanicInLib, NoSilentResultDrop, NoSyncIo,
+    NoUnwrapExpect, PreferFromOverInto, RequireDocComments, RequireThiserror, RequireTracing,
+    TracingEnvInit,
 };
 use arch_lint_core::{Config, RuleBox, RuleConfig};
 
@@ -117,6 +119,8 @@ const ALL: &[&str] = &[
     "no-panic-in-lib",
     "require-doc-comments",
     "no-silent-result-drop",
+    "no-blanket-allow",
+    "no-block-on-in-async",
 ];
 
 /// Resolves a rule code (`AL001`) to its kebab-case name. Names pass through.
@@ -135,6 +139,8 @@ pub fn canonical_rule_name(name_or_code: &str) -> Option<&'static str> {
         "AL011" | "no-panic-in-lib" => "no-panic-in-lib",
         "AL012" | "require-doc-comments" => "require-doc-comments",
         "AL013" | "no-silent-result-drop" => "no-silent-result-drop",
+        "AL014" | "no-blanket-allow" => "no-blanket-allow",
+        "AL015" | "no-block-on-in-async" => "no-block-on-in-async",
         _ => return None,
     };
     Some(name)
@@ -229,6 +235,15 @@ fn build_rule(
         }
         "require-doc-comments" => Box::new(build_require_doc_comments(name, cfg)?),
         "no-silent-result-drop" => Box::new(build_no_silent_result_drop(name, preset, cfg)?),
+        "no-blanket-allow" => Box::new(build_no_blanket_allow(name, preset, cfg)?),
+        "no-block-on-in-async" => {
+            let opts: NoBlockOnInAsyncOptions = parse_options(name, cfg)?;
+            let base = NoBlockOnInAsync::new();
+            let allow_in_tests = opts
+                .allow_in_tests
+                .unwrap_or(!strict && base.allow_in_tests);
+            Box::new(base.allow_in_tests(allow_in_tests))
+        }
         _ => return Ok(None),
     };
     Ok(Some(rule))
@@ -303,10 +318,35 @@ fn build_no_silent_result_drop(
     let allow_let_underscore = opts
         .allow_let_underscore
         .unwrap_or(base.allow_let_underscore);
+    let allow_unwrap_or = opts.allow_unwrap_or.unwrap_or(base.allow_unwrap_or);
     Ok(base
         .allow_in_tests(allow_in_tests)
         .allow_ok(allow_ok)
-        .allow_let_underscore(allow_let_underscore))
+        .allow_let_underscore(allow_let_underscore)
+        .allow_unwrap_or(allow_unwrap_or))
+}
+
+/// `no-blanket-allow`: the list of broad lints is the same under every preset,
+/// and only the test allowance relaxes outside `strict`.
+fn build_no_blanket_allow(
+    name: &str,
+    preset: Preset,
+    cfg: Option<&RuleConfig>,
+) -> Result<NoBlanketAllow, RuleOptionsError> {
+    let strict = preset == Preset::Strict;
+    let opts: NoBlanketAllowOptions = parse_options(name, cfg)?;
+    let base = NoBlanketAllow::new();
+    let allow_in_tests = opts
+        .allow_in_tests
+        .unwrap_or(!strict && base.allow_in_tests);
+    let rule = base.allow_in_tests(allow_in_tests);
+    Ok(match opts.lints {
+        Some(lints) => {
+            let refs: Vec<&str> = lints.iter().map(String::as_str).collect();
+            rule.lints(&refs)
+        }
+        None => rule,
+    })
 }
 
 /// Validates every `[rules.<name>]` table in `config`, regardless of preset.
@@ -351,10 +391,12 @@ pub fn recommended_rules() -> Vec<RuleBox> {
 
 /// Returns the strict set of rules.
 ///
-/// Includes every built-in rule (AL001-AL013), with stricter settings:
+/// Includes every built-in rule (AL001-AL015), with stricter settings:
 /// - `no-unwrap-expect` - no exceptions in tests, `.expect()` forbidden
 /// - `no-silent-result-drop` - no exceptions in tests, `.ok()` forbidden
 /// - `no-panic-in-lib` - no exceptions in tests
+/// - `no-blanket-allow` (AL014) - only in this preset, no exceptions in tests
+/// - `no-block-on-in-async` (AL015) - only in this preset, no exceptions in tests
 #[must_use]
 pub fn strict_rules() -> Vec<RuleBox> {
     Preset::Strict.rules()
@@ -703,6 +745,72 @@ fn foo() { let r: Result<u8, ()> = Ok(1); let _v = r.ok(); }
             violations(&Preset::Strict.rules(), "AL013", "src/lib.rs", ok_call),
             1
         );
+    }
+
+    #[test]
+    fn allow_unwrap_or_option_reaches_the_rule() {
+        let fallback = r#"
+fn foo(name: Option<String>) -> String { name.unwrap_or("untitled".to_owned()) }
+"#;
+        let ok_call = r"
+fn foo() { let r: Result<u8, ()> = Ok(1); let _v = r.ok(); }
+";
+
+        // Off by default, under every preset.
+        for preset in [Preset::Recommended, Preset::Strict] {
+            assert_eq!(
+                violations(&preset.rules(), "AL013", "src/lib.rs", fallback),
+                1
+            );
+        }
+
+        let config = Config::parse("[rules.no-silent-result-drop]\nallow_unwrap_or = true\n")
+            .expect("parse");
+        for preset in [Preset::Recommended, Preset::Strict] {
+            let rules = preset.rules_with_config(&config).expect("options parse");
+            assert_eq!(violations(&rules, "AL013", "src/lib.rs", fallback), 0);
+            // It relaxes `unwrap_or*` only; `.ok()` is still reported.
+            assert_eq!(violations(&rules, "AL013", "src/lib.rs", ok_call), 1);
+        }
+    }
+
+    #[test]
+    fn no_blanket_allow_and_no_block_on_in_async_ship_in_strict_only() {
+        let has = |preset: Preset, code: &str| preset.rules().iter().any(|r| r.code() == code);
+        for code in ["AL014", "AL015"] {
+            assert!(has(Preset::Strict, code), "{code} is missing from strict");
+            assert!(!has(Preset::Recommended, code), "{code} is in recommended");
+            assert!(!has(Preset::Minimal, code), "{code} is in minimal");
+        }
+    }
+
+    #[test]
+    fn default_no_blanket_allow_and_no_block_on_in_async_test_allowance() {
+        let blanket = "#![allow(dead_code)]\n";
+        let block_on = r"
+#[cfg(test)]
+mod tests {
+    async fn helper() { handle.block_on(load()); }
+}
+";
+        // allow_in_tests: false under strict.
+        let strict = Preset::Strict.rules();
+        assert_eq!(
+            violations(&strict, "AL014", "tests/common/mod.rs", blanket),
+            1
+        );
+        assert_eq!(violations(&strict, "AL015", "src/lib.rs", block_on), 1);
+
+        // Built outside a preset they keep the base default (allow_in_tests = true).
+        let standalone = vec![
+            rule_by_name("AL014").expect("AL014"),
+            rule_by_name("AL015").expect("AL015"),
+        ];
+        assert_eq!(
+            violations(&standalone, "AL014", "tests/common/mod.rs", blanket),
+            0
+        );
+        assert_eq!(violations(&standalone, "AL015", "src/lib.rs", block_on), 0);
     }
 
     #[test]
