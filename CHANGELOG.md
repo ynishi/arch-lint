@@ -7,7 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`no-blanket-allow` (AL014) reports a crate- or module-wide `#![allow(..)]`
+  of a broad lint (#49).** One inner attribute at the top of a file turns a
+  group of lints off for everything in it, and Clippy's `allow_attributes` only
+  looks at outer attributes. The rule reports each lint in `lints` that an
+  `#![allow(..)]` names, at its place in the attribute; the default list is
+  `warnings`, `unused`, `dead_code`, `clippy::all` and `clippy::pedantic`, and
+  setting `lints` replaces it. A narrow lint, `#![expect(..)]`,
+  `#![cfg_attr(.., allow(..))]`, an outer `#[allow(..)]` and an inner attribute
+  inside `mod x { .. }` are not reported. A file that is not the crate root is
+  checked too, since the attribute covers its whole module. It is a warning and
+  runs only under the `strict` preset. `allow_in_tests` skips test files
+  (default `true`, `false` under `strict`). `#[arch_lint::allow]` has no item to
+  sit on here, so suppress it with a comment on the lint's line or the
+  attribute's line, or with `exclude_files`.
+
+- **`no-block-on-in-async` (AL015) reports `block_on` inside async code
+  (#50).** A path call or a method call named `block_on` in an `async fn`, an
+  `async` block or an `async` closure blocks the executor's thread, and with
+  Tokio it panics. The rule goes by the name, as AL013 does. A closure that is
+  not `async` (`spawn_blocking(move || ..)`, `thread::spawn(|| ..)`), a nested
+  `fn` that is not `async` and anything inside a macro invocation are not
+  reported. It is a warning and runs only under the `strict` preset.
+  `allow_in_tests` works as it does for AL001, and
+  `#[arch_lint::allow(no_block_on_in_async)]` on a function, an `impl` method, a
+  default method of a trait, an `impl` block or a module suppresses it.
+
+- **`no-silent-result-drop` (AL013) takes `allow_unwrap_or` (#46).** The rule
+  matches method names and cannot tell an `Option` from a `Result`, so
+  `name.unwrap_or("untitled")` on an `Option` was reported with no way to accept
+  it short of an allow comment on every call. `allow_unwrap_or = true` stops the
+  rule from reporting `.unwrap_or()`, `.unwrap_or_default()` and
+  `.unwrap_or_else()`, on an `Option` and on a `Result` alike. `.ok()` and
+  `let _ = ...` stay with `allow_ok` and `allow_let_underscore`. The default is
+  `false` under every preset, so nothing changes until it is set. The receiver
+  of an accepted call is still visited: `result.ok().unwrap_or(x)` still
+  reports the `.ok()`.
+
 ### Changed
+
+- **`no-error-swallowing` (AL003) now reports an `Err` handler that does
+  nothing (#48).** `Err(_) => {}`, `Err(_) => ()`, `Err(e) => {}` and
+  `if let Err(_) = x {}` (an empty block, `()`, or a block holding only `()`)
+  are reported as `Error is caught and ignored`, with the same weight and the
+  same position as the logging case. Only a handler that catches every error
+  is reported: `Err(_)`, `Err(..)` and a lowercase or `_`-prefixed binding,
+  without a guard. `Err(TryRecvError::Empty) => {}`, `Err(Empty) => {}`,
+  `Err(TIMEOUT) => {}` and `Err(e) if e.kind() == NotFound => {}` pick one
+  error to ignore and are not reported. None of these are read: `if let .. && ..`,
+  `while let Err(_) = ..`, and anything inside a macro. This can add reports to
+  a project that passed before, test code included; accept them with the
+  baseline or with `// arch-lint: allow(no-error-swallowing) reason="..."`.
+  The two messages the rule already had are unchanged, so existing baseline
+  entries still match. The rule's `description()` is now
+  `Forbids catching errors without propagating or handling them`.
+
+- **`NoSilentResultDrop` and `NoSilentResultDropOptions` have a new public
+  field, `allow_unwrap_or` (#46).** Code that builds either with a struct
+  literal needs the new field; `NoSilentResultDrop::new()`, `Default` and the
+  builder methods are unaffected, and `NoSilentResultDrop` has a new builder
+  method `allow_unwrap_or(bool)`.
 
 - **The crates' `homepage` is now the project site, https://ynishi.github.io/arch-lint/ (#43).**
   crates.io and docs.rs link to the site instead of the repository; the

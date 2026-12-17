@@ -21,6 +21,8 @@
 //! | AL011 | `no-panic-in-lib` | Forbids panic macros in library code |
 //! | AL012 | `require-doc-comments` | Requires documentation comments on public items |
 //! | AL013 | `no-silent-result-drop` | Forbids silently discarding Result error information |
+//! | AL014 | `no-blanket-allow` | Forbids a crate- or module-wide `#![allow(..)]` of a broad lint |
+//! | AL015 | `no-block-on-in-async` | Forbids `block_on` inside async code |
 //!
 //! ## Usage
 //!
@@ -38,8 +40,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod allow_comment;
 mod async_trait_send_check;
 mod handler_complexity;
+mod no_blanket_allow;
+mod no_block_on_in_async;
 mod no_error_swallowing;
 mod no_panic_in_lib;
 mod no_silent_result_drop;
@@ -55,6 +60,8 @@ mod tracing_env_init;
 
 pub use async_trait_send_check::{AsyncTraitSendCheck, RuntimeMode};
 pub use handler_complexity::{HandlerComplexity, HandlerComplexityConfig};
+pub use no_blanket_allow::NoBlanketAllow;
+pub use no_block_on_in_async::NoBlockOnInAsync;
 pub use no_error_swallowing::NoErrorSwallowing;
 pub use no_panic_in_lib::NoPanicInLib;
 pub use no_silent_result_drop::NoSilentResultDrop;
@@ -62,10 +69,10 @@ pub use no_sync_io::NoSyncIo;
 pub use no_unwrap_expect::NoUnwrapExpect;
 pub use options::{
     rule_option_schema, rule_option_schemas, AsyncTraitSendCheckOptions, HandlerComplexityOptions,
-    NoErrorSwallowingOptions, NoPanicInLibOptions, NoSilentResultDropOptions, NoSyncIoOptions,
-    NoUnwrapExpectOptions, PreferFromOverIntoOptions, RequireDocCommentsOptions,
-    RequireThiserrorOptions, RequireTracingOptions, RuleOptionSchema, RuleOptionsError,
-    TracingEnvInitOptions,
+    NoBlanketAllowOptions, NoBlockOnInAsyncOptions, NoErrorSwallowingOptions, NoPanicInLibOptions,
+    NoSilentResultDropOptions, NoSyncIoOptions, NoUnwrapExpectOptions, PreferFromOverIntoOptions,
+    RequireDocCommentsOptions, RequireThiserrorOptions, RequireTracingOptions, RuleOptionSchema,
+    RuleOptionsError, TracingEnvInitOptions,
 };
 pub use prefer_from_over_into::PreferFromOverInto;
 pub use presets::{

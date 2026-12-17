@@ -194,6 +194,41 @@ pub struct NoSilentResultDropOptions {
     /// Allow discarding the value through `let _ = ...`.
     /// Default: `false`, under every preset.
     pub allow_let_underscore: Option<bool>,
+
+    /// Allow `.unwrap_or()`, `.unwrap_or_default()` and `.unwrap_or_else()`.
+    /// The rule cannot tell an `Option` from a `Result`, so this is the option
+    /// for code that falls back on an `Option`; when on, a `Result`'s
+    /// `unwrap_or*` is not reported either.
+    /// Default: `false`, under every preset.
+    pub allow_unwrap_or: Option<bool>,
+}
+
+/// Options for `no-blanket-allow` (AL014).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields, default)]
+pub struct NoBlanketAllowOptions {
+    /// The lints that count as broad. Replaces the default list; it does not add
+    /// to it.
+    /// Default: `warnings`, `unused`, `dead_code`, `clippy::all` and
+    /// `clippy::pedantic`, under every preset.
+    pub lints: Option<Vec<String>>,
+
+    /// Skip test files, such as `tests/common/mod.rs`.
+    /// Default: `true` under `recommended` and `minimal`, `false` under `strict`.
+    pub allow_in_tests: Option<bool>,
+}
+
+/// Options for `no-block-on-in-async` (AL015).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields, default)]
+pub struct NoBlockOnInAsyncOptions {
+    /// Allow `block_on` inside `#[cfg(test)]` code.
+    /// Default: `true` under `recommended` and `minimal`, `false` under `strict`.
+    pub allow_in_tests: Option<bool>,
 }
 
 /// One rule's identity together with the JSON Schema of its options table.
@@ -270,6 +305,16 @@ pub fn rule_option_schemas() -> Vec<RuleOptionSchema> {
             code: "AL013",
             name: "no-silent-result-drop",
             schema: schemars::schema_for!(NoSilentResultDropOptions),
+        },
+        RuleOptionSchema {
+            code: "AL014",
+            name: "no-blanket-allow",
+            schema: schemars::schema_for!(NoBlanketAllowOptions),
+        },
+        RuleOptionSchema {
+            code: "AL015",
+            name: "no-block-on-in-async",
+            schema: schemars::schema_for!(NoBlockOnInAsyncOptions),
         },
     ]
 }
@@ -394,7 +439,7 @@ mod tests {
     #[test]
     fn no_silent_result_drop_options_round_trip() {
         let cfg = rule_config(
-            "[rules.no-silent-result-drop]\nallow_in_tests = false\nallow_ok = true\nallow_let_underscore = true\n",
+            "[rules.no-silent-result-drop]\nallow_in_tests = false\nallow_ok = true\nallow_let_underscore = true\nallow_unwrap_or = true\n",
         );
         let opts: NoSilentResultDropOptions =
             parse_options("no-silent-result-drop", Some(&cfg)).expect("parses");
@@ -404,6 +449,7 @@ mod tests {
                 allow_in_tests: Some(false),
                 allow_ok: Some(true),
                 allow_let_underscore: Some(true),
+                allow_unwrap_or: Some(true),
             }
         );
     }

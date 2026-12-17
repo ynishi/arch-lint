@@ -6,7 +6,7 @@ Architecture linter with dual engines: syn (Rust AST) and Tree-sitter (cross-lan
 
 arch-lint is designed to catch architectural violations and enforce coding patterns that are often missed by both humans and AI during code review. It provides two complementary engines:
 
-- **syn engine** - Per-file Rust AST analysis: built-in rules (AL001-AL013) and TOML-declared rules (ALD001-ALD011)
+- **syn engine** - Per-file Rust AST analysis: built-in rules (AL001-AL015) and TOML-declared rules (ALD001-ALD011)
 - **tree-sitter engine** - Cross-language layer dependency enforcement (LAYER001, PATTERN001, NAMING001)
 
 ## Crate Structure
@@ -16,7 +16,7 @@ arch-lint/
 ├── crates/
 │   ├── arch-lint/            # Facade + driver: Session, report, check!() runner
 │   ├── arch-lint-core/       # Core framework (traits, analyzer, config, declarative rules)
-│   ├── arch-lint-rules/      # Built-in syn rules (AL001-AL013) + presets/registry
+│   ├── arch-lint-rules/      # Built-in syn rules (AL001-AL015) + presets/registry
 │   ├── arch-lint-ts/         # Tree-sitter engine (layer enforcement) + TsSession driver
 │   ├── arch-lint-cli/        # CLI binary (argument parsing, engine dispatch)
 │   └── arch-lint-macros/     # Procedural macros: #[arch_lint::allow], arch_lint::check!()
@@ -45,7 +45,7 @@ Collection of general-purpose rules:
 |------|------|-------------|
 | AL001 | `no-unwrap-expect` | Forbids `.unwrap()` and `.expect()` |
 | AL002 | `no-sync-io` | Forbids blocking I/O in async contexts |
-| AL003 | `no-error-swallowing` | Forbids catching errors with only logging |
+| AL003 | `no-error-swallowing` | Forbids catching errors without propagating or handling them |
 | AL004 | `handler-complexity` | Limits handler function complexity |
 | AL005 | `require-thiserror` | Requires `thiserror` for error types |
 | AL006 | `require-tracing` | Requires `tracing` instead of `log` |
@@ -55,6 +55,8 @@ Collection of general-purpose rules:
 | AL011 | `no-panic-in-lib` | Forbids panic macros in library code |
 | AL012 | `require-doc-comments` | Requires docs on public items |
 | AL013 | `no-silent-result-drop` | Forbids silently discarding `Result` errors |
+| AL014 | `no-blanket-allow` | Forbids a crate- or module-wide `#![allow(..)]` of a broad lint |
+| AL015 | `no-block-on-in-async` | Forbids `block_on` inside async code |
 
 `presets.rs` is the registry: it maps names/codes to constructors, applies
 `[rules.<name>]` options, and defines the presets. Every rule must be
@@ -62,7 +64,7 @@ registered there to be reachable from `list-rules`, `--rules`, and `strict`.
 
 Presets:
 - `Recommended` - AL001, AL002, AL003, AL005, AL006, AL007, AL013 (default)
-- `Strict` - All rules; no test exceptions, `.expect()` and `.ok()` forbidden
+- `Strict` - All rules (AL014 and AL015 only here); no test exceptions, `.expect()` and `.ok()` forbidden
 - `Minimal` - AL001 only (`.expect()` allowed) for gradual adoption
 
 ### arch-lint-ts

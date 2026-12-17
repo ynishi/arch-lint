@@ -11,7 +11,7 @@ arch-lint provides multiple ways to suppress violations at different scopes: lin
 | File | Configuration (`exclude_files`) | Entire file |
 | Global | Configuration (`enabled = false`) | Project-wide exclusion |
 
-Both directives apply to the built-in rules (AL001-AL013) **and** to the
+Both directives apply to the built-in rules (AL001-AL015) **and** to the
 declarative rules from `arch-lint.toml` (ALD001-ALD011); see
 [Declarative rules](#declarative-rules-ald001-ald011) below for the names a
 declarative rule answers to.
@@ -54,6 +54,10 @@ mod startup {
     // All sync I/O allowed in this module
 }
 ```
+
+AL014 (`no-blanket-allow`) reads the `#![allow(..)]` attributes at the top of a
+file, which are not on an item, so `#[arch_lint::allow(...)]` does not reach it.
+Use a comment or `exclude_files`.
 
 ## Mandatory Reasoning
 

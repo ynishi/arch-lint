@@ -47,6 +47,10 @@
 //! - `allow_in_tests`: Allow in test code (default: true)
 //! - `allow_ok`: Allow `.ok()` conversion (default: false)
 //! - `allow_let_underscore`: Allow `let _ = ...` (default: false)
+//! - `allow_unwrap_or`: Allow `.unwrap_or()`, `.unwrap_or_default()` and
+//!   `.unwrap_or_else()` (default: false). The rule cannot tell an `Option` from
+//!   a `Result`, so this is the option for code that falls back on an
+//!   `Option`; it stops reporting these methods on a `Result` too.
 
 use arch_lint_core::utils::allowance::check_allow_with_reason;
 use arch_lint_core::utils::ScopeTracker;
@@ -60,10 +64,66 @@ pub const CODE: &str = "AL013";
 /// Rule name for no-silent-result-drop.
 pub const NAME: &str = "no-silent-result-drop";
 
-/// Method names that silently discard the `Err` variant of a `Result`.
-const SILENT_DROP_METHODS: &[&str] = &["unwrap_or", "unwrap_or_default", "unwrap_or_else", "ok"];
+/// A method that silently discards the `Err` variant of a `Result`.
+///
+/// The one place that says which method names count. The options answer
+/// through [`NoSilentResultDrop::accepts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropMethod {
+    /// `.unwrap_or(..)`
+    UnwrapOr,
+    /// `.unwrap_or_default()`
+    UnwrapOrDefault,
+    /// `.unwrap_or_else(..)`
+    UnwrapOrElse,
+    /// `.ok()`
+    Ok,
+}
+
+impl DropMethod {
+    /// Classifies a method call by its name; `None` when it keeps the error.
+    fn of(method: &syn::Ident) -> Option<Self> {
+        match method.to_string().as_str() {
+            "unwrap_or" => Some(Self::UnwrapOr),
+            "unwrap_or_default" => Some(Self::UnwrapOrDefault),
+            "unwrap_or_else" => Some(Self::UnwrapOrElse),
+            "ok" => Some(Self::Ok),
+            _ => None,
+        }
+    }
+
+    /// The violation message for this method.
+    fn message(self) -> &'static str {
+        match self {
+            Self::UnwrapOr => {
+                ".unwrap_or() silently discards the error — use `match` or `?` to handle it"
+            }
+            Self::UnwrapOrDefault => {
+                ".unwrap_or_default() silently discards the error — use `match` or `?` to handle it"
+            }
+            Self::UnwrapOrElse => {
+                ".unwrap_or_else() silently discards the error — use `match` or `?` to handle it"
+            }
+            Self::Ok => ".ok() erases error information by converting Result to Option",
+        }
+    }
+
+    /// The suggestion for this method.
+    fn suggestion(self) -> &'static str {
+        match self {
+            Self::UnwrapOr | Self::UnwrapOrDefault | Self::UnwrapOrElse => {
+                "Use `match` with explicit error handling, or propagate with `?`"
+            }
+            Self::Ok => "Propagate with `?`, or use `match` to handle both variants explicitly",
+        }
+    }
+}
 
 /// Forbids silently discarding `Result` error information.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent switch of the rule's options table"
+)]
 #[derive(Debug, Clone)]
 pub struct NoSilentResultDrop {
     /// Allow in test code.
@@ -72,6 +132,10 @@ pub struct NoSilentResultDrop {
     pub allow_ok: bool,
     /// Allow `let _ = expr` pattern (less strict mode).
     pub allow_let_underscore: bool,
+    /// Allow `.unwrap_or()`, `.unwrap_or_default()` and `.unwrap_or_else()`
+    /// (less strict mode). The rule cannot tell an `Option` from a `Result`, so
+    /// this also stops reporting those methods on a `Result`.
+    pub allow_unwrap_or: bool,
     /// Custom severity.
     pub severity: Severity,
 }
@@ -90,6 +154,7 @@ impl NoSilentResultDrop {
             allow_in_tests: true,
             allow_ok: false,
             allow_let_underscore: false,
+            allow_unwrap_or: false,
             severity: Severity::Warning,
         }
     }
@@ -115,11 +180,29 @@ impl NoSilentResultDrop {
         self
     }
 
+    /// Sets whether to allow `.unwrap_or()`, `.unwrap_or_default()` and
+    /// `.unwrap_or_else()`.
+    #[must_use]
+    pub fn allow_unwrap_or(mut self, allow: bool) -> Self {
+        self.allow_unwrap_or = allow;
+        self
+    }
+
     /// Sets the severity level.
     #[must_use]
     pub fn severity(mut self, severity: Severity) -> Self {
         self.severity = severity;
         self
+    }
+
+    /// Whether the options accept this method.
+    fn accepts(&self, method: DropMethod) -> bool {
+        match method {
+            DropMethod::Ok => self.allow_ok,
+            DropMethod::UnwrapOr | DropMethod::UnwrapOrDefault | DropMethod::UnwrapOrElse => {
+                self.allow_unwrap_or
+            }
+        }
     }
 }
 
@@ -171,7 +254,7 @@ impl SilentResultDropVisitor<'_> {
         self.scope.suppressed()
     }
 
-    fn report_method_violation(&mut self, method_name: &str, span: proc_macro2::Span) {
+    fn report_method_violation(&mut self, method: DropMethod, span: proc_macro2::Span) {
         let start = span.start();
 
         // Check for inline allow comment
@@ -198,40 +281,9 @@ impl SilentResultDropVisitor<'_> {
 
         let location = Location::new(self.ctx.relative_path.clone(), start.line, start.column + 1);
 
-        let (message, suggestion) = match method_name {
-            "unwrap_or" => (
-                ".unwrap_or() silently discards the error — use `match` or `?` to handle it"
-                    .to_owned(),
-                Suggestion::new(
-                    "Use `match` with explicit error handling, or propagate with `?`",
-                ),
-            ),
-            "unwrap_or_default" => (
-                ".unwrap_or_default() silently discards the error — use `match` or `?` to handle it"
-                    .to_owned(),
-                Suggestion::new(
-                    "Use `match` with explicit error handling, or propagate with `?`",
-                ),
-            ),
-            "unwrap_or_else" => (
-                ".unwrap_or_else() silently discards the error — use `match` or `?` to handle it"
-                    .to_owned(),
-                Suggestion::new(
-                    "Use `match` with explicit error handling, or propagate with `?`",
-                ),
-            ),
-            "ok" => (
-                ".ok() erases error information by converting Result to Option".to_owned(),
-                Suggestion::new(
-                    "Propagate with `?`, or use `match` to handle both variants explicitly",
-                ),
-            ),
-            _ => unreachable!("only called for known methods"),
-        };
-
         self.violations.push(
-            Violation::new(CODE, NAME, self.rule.severity, location, message)
-                .with_suggestion(suggestion),
+            Violation::new(CODE, NAME, self.rule.severity, location, method.message())
+                .with_suggestion(Suggestion::new(method.suggestion())),
         );
     }
 
@@ -301,17 +353,12 @@ impl<'ast> Visit<'ast> for SilentResultDropVisitor<'_> {
             return;
         }
 
-        let method_name = node.method.to_string();
-
-        // Check if this is a silent-drop method
-        if SILENT_DROP_METHODS.contains(&method_name.as_str()) {
-            // Skip .ok() if configured to allow
-            if method_name == "ok" && self.rule.allow_ok {
-                syn::visit::visit_expr_method_call(self, node);
-                return;
+        // Report a silent-drop method unless the options accept it. Either way,
+        // the receiver is visited: `result.ok().unwrap_or(x)` has an `.ok()` in it.
+        if let Some(method) = DropMethod::of(&node.method) {
+            if !self.rule.accepts(method) {
+                self.report_method_violation(method, node.method.span());
             }
-
-            self.report_method_violation(&method_name, node.method.span());
         }
 
         syn::visit::visit_expr_method_call(self, node);
@@ -641,5 +688,74 @@ fn foo() {
         // `let _result = ...` is different from `let _ = ...`
         // The former keeps the value alive; the latter drops immediately
         assert!(violations.is_empty());
+    }
+
+    // ── allow_unwrap_or ──
+
+    #[test]
+    fn allow_unwrap_or_is_off_by_default() {
+        assert!(!NoSilentResultDrop::new().allow_unwrap_or);
+    }
+
+    #[test]
+    fn allow_unwrap_or_config_skips_the_three_methods_on_option_and_result() {
+        let rule = NoSilentResultDrop::new().allow_unwrap_or(true);
+        let violations = check_code_with(
+            r#"
+fn foo(name: Option<String>) -> String {
+    let a = name.unwrap_or("untitled".to_owned());
+    let b = name.unwrap_or_default();
+    let c = name.unwrap_or_else(|| "untitled".to_owned());
+    let result: Result<String, Error> = try_parse();
+    let d = result.unwrap_or("untitled".to_owned());
+    let e = result.unwrap_or_default();
+    let f = result.unwrap_or_else(|_| "untitled".to_owned());
+    a
+}
+"#,
+            &rule,
+        );
+        assert!(violations.is_empty());
+    }
+
+    #[test]
+    fn allow_unwrap_or_config_still_reports_ok_and_let_underscore() {
+        let rule = NoSilentResultDrop::new().allow_unwrap_or(true);
+        let violations = check_code_with(
+            r"
+fn foo() {
+    let opt = result.ok();
+}
+",
+            &rule,
+        );
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains(".ok()"));
+
+        let violations = check_code_with(
+            r"
+fn foo() {
+    let _ = save();
+}
+",
+            &rule,
+        );
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains("let _ = ..."));
+    }
+
+    #[test]
+    fn allow_unwrap_or_config_still_reports_the_ok_in_the_receiver() {
+        let rule = NoSilentResultDrop::new().allow_unwrap_or(true);
+        let violations = check_code_with(
+            r"
+fn foo() -> String {
+    result.ok().unwrap_or(x)
+}
+",
+            &rule,
+        );
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains(".ok()"));
     }
 }

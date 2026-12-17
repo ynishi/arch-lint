@@ -156,6 +156,46 @@ fn exclude_pattern_skips_files() {
     assert!(result.violations.is_empty());
 }
 
+#[test]
+fn allow_unwrap_or_and_a_severity_override_reach_the_analysis() {
+    let tmp = TempDir::new().expect("tempdir");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).expect("create dirs");
+    fs::write(
+        src.join("drops.rs"),
+        "fn drops(result: Result<String, ()>) -> Option<String> {\n    result.ok()\n}\n",
+    )
+    .expect("write source");
+    fs::write(
+        src.join("falls_back.rs"),
+        "fn falls_back(name: Option<String>) -> String {\n    name.unwrap_or(\"untitled\".to_owned())\n}\n",
+    )
+    .expect("write source");
+
+    let config = r#"
+preset = "recommended"
+
+[rules.no-silent-result-drop]
+severity = "error"
+allow_unwrap_or = true
+"#;
+    let session = Session::from_config_str(tmp.path(), config).expect("session builds");
+    let result = session.run().expect("analysis runs");
+
+    let drops: Vec<_> = result
+        .violations
+        .iter()
+        .filter(|v| v.code == "AL013")
+        .collect();
+    assert_eq!(drops.len(), 1, "got {drops:?}");
+    assert_eq!(drops[0].severity, Severity::Error);
+    assert!(
+        drops[0].location.file.ends_with("drops.rs"),
+        "{:?}",
+        drops[0].location
+    );
+}
+
 // ── ScopeGraph (issue #4) ──
 
 /// A project with a `domain` file that imports from `infra`.
