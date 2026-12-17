@@ -2,19 +2,45 @@
 
 use anyhow::{bail, Context, Result};
 use arch_lint::baseline::Baseline;
+use arch_lint::rules::Preset;
 use arch_lint::session::{ConfigSource, Session};
+use arch_lint_core::Severity;
 use std::path::Path;
 
 use super::Outcome;
 use crate::OutputFormat;
 
+/// Settings the command line overrides for one run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Overrides {
+    /// `--preset`: the rule set to run instead of `preset` in the
+    /// configuration file.
+    pub preset: Option<Preset>,
+    /// `--fail-on`: the lowest severity that fails the run instead of
+    /// `fail_on` in the configuration file.
+    pub fail_on: Option<Severity>,
+}
+
+impl Overrides {
+    /// Argument first, then the configuration file, then the default.
+    fn apply(self, mut session: Session) -> Session {
+        if let Some(preset) = self.preset {
+            session = session.with_preset(preset);
+        }
+        if let Some(fail_on) = self.fail_on {
+            session = session.with_fail_on(fail_on);
+        }
+        session
+    }
+}
+
 /// Runs the check command.
 ///
 /// Rule selection mirrors `arch_lint::check!()`:
-/// `--rules` > `preset` in config > `recommended`. Declarative rules
-/// (`[[restrict-use]]`, `[[require-use]]`, `[[deny-scope-dep]]`) from the
-/// config file are always added. Returns [`Outcome::Violations`] when any
-/// violation at or above `fail_on` (config, default `error`) is found;
+/// `--rules` > `--preset` > `preset` in config > `recommended`. Declarative
+/// rules (`[[restrict-use]]`, `[[require-use]]`, `[[deny-scope-dep]]`) from
+/// the config file are always added. Returns [`Outcome::Violations`] when any
+/// violation at or above `fail_on` (`--fail-on` > config > `error`) is found;
 /// `main` turns that into exit status 1.
 ///
 /// `baseline` and `update_baseline` implement the `--baseline` /
@@ -44,8 +70,9 @@ pub fn run(
     source: &ConfigSource,
     baseline: Option<&Path>,
     update_baseline: bool,
+    overrides: Overrides,
 ) -> Result<Outcome> {
-    let mut session = Session::from_source(path, source.clone())?;
+    let mut session = overrides.apply(Session::from_source(path, source.clone())?);
 
     for pattern in exclude {
         session = session.with_exclude(pattern);

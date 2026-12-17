@@ -125,10 +125,10 @@ auto-detect: a `[[layers]]` configuration is rejected outright, since there is
 no scope graph to draw for the tree-sitter engine.
 
 `check` (syn engine) selects rules the same way `check!()` does:
-`--rules` > `preset` in config > `recommended`, then adds declarative rules
-from the config. Both paths go through `Session`, so the selection logic exists
-once. It exits non-zero when a violation at or above `fail_on` (config, default
-`error`) is found.
+`--rules` > `--preset` > `preset` in config > `recommended`, then adds
+declarative rules from the config. Both paths go through `Session`, so the
+selection logic exists once. It exits non-zero when a violation at or above
+`fail_on` (`--fail-on` > config > `error`) is found.
 
 ANSI colours in `--format text` are emitted only when stdout is a terminal
 (`std::io::IsTerminal`); the same applies to the `tracing` log lines. Redirected

@@ -14,6 +14,8 @@ cargo arch-lint check --rules no-unwrap-expect  # Run specific rules
 cargo arch-lint check --format json             # JSON output for CI
 cargo arch-lint check --format sarif            # SARIF 2.1.0, for GitHub code scanning
 cargo arch-lint check --engine ts               # Force tree-sitter engine
+cargo arch-lint check --preset strict           # This run's rule set, not the file's
+cargo arch-lint check --fail-on warning         # This run's failure threshold, not the file's
 cargo arch-lint check --exit-zero               # Report, but never fail the step
 cargo arch-lint check --baseline b.toml --update-baseline  # (re)write a baseline
 cargo arch-lint check --baseline b.toml         # Report only violations beyond it
@@ -155,8 +157,12 @@ the grep-able, scriptable form.
 It writes whatever the run in front of it found, so combining it with
 `--rules` or `--exclude` writes a **partial** baseline — only the
 selected rules' (or unexcluded files') violations, not the full set — which
-then under-baselines everything else. Run `--update-baseline` with the
-same `--rules` / `--exclude` (or none) that CI's `--baseline` run uses.
+then under-baselines everything else. `--preset` changes the set too: under
+a looser preset the baseline misses violations, under a stricter one it
+holds entries that a plain run reports as stale. Run `--update-baseline`
+with the same `--rules` / `--preset` / `--exclude` (or none) that CI's
+`--baseline` run uses. `--fail-on` does not have to match: it changes which
+violations fail the run, not which are found.
 
 The same baseline works from `check!()`, so the `cargo test` gate benefits
 too — the path is relative to the workspace root, like `config`:
@@ -166,11 +172,37 @@ too — the path is relative to the workspace root, like `config`:
 arch_lint::check!(baseline = "arch-lint.baseline.toml");
 ```
 
+### Stricter in one place
+
+How strict a run should be often depends on where it runs. A person working
+on a change reads warnings as advice; a pre-push hook, or a CI job for pull
+requests written by a coding agent, should stop on them. Two arguments of
+`check` set that per run, so the configuration file stays as it is:
+
+```bash
+cargo arch-lint check                                    # a person: the file as it is
+cargo arch-lint check --preset strict --fail-on warning  # pre-push, CI for agent pull requests
+```
+
+- `--preset <recommended|strict|minimal>` picks the built-in rule set instead
+  of `preset` in the file. `[rules.*]` tables and the declarative rules apply
+  as before. It cannot be combined with `--rules`, which replaces the preset
+  (a usage error, exit `2`).
+- `--fail-on <error|warning|info>` moves the threshold for exit status `1`
+  instead of `fail_on` in the file. The severity printed for each violation
+  does not change, and it works together with `--rules`.
+
+An argument wins over the file, and the file over the default, as with
+`check!()`. Both are for the syn engine only; with the tree-sitter engine
+each is an error (exit `2`) that names it. Which of them a baseline has to
+be written with is in [Adopting on an existing
+codebase](#adopting-on-an-existing-codebase).
+
 ### Exit status
 
 | Code | Meaning |
 |------|---------|
-| `0` | Ran; no violation at or above `fail_on` (or `--exit-zero` was given) |
+| `0` | Ran; no violation at or above `fail_on` (config or `--fail-on`), or `--exit-zero` was given |
 | `1` | Ran; violations at or above `fail_on` were found |
 | `2` | Could not run: configuration error, unknown rule, unreadable path, I/O error |
 
@@ -327,6 +359,17 @@ Pin a release tag, for example `arch-lint-v0.9.0`, for `rev` — the same one
 as for the action above; it is the first to ship `.pre-commit-hooks.yaml`. See
 [CONTRIBUTING.md](../CONTRIBUTING.md), "Verification", for the
 `pre-commit try-repo` check a maintainer runs before relying on it.
+
+To run the hook stricter than the file, pass the arguments from the hook's
+`args`; they are appended after `entry` (see "Stricter in one place"):
+
+```yaml
+    hooks:
+      - id: arch-lint
+        args: [--preset, strict, --fail-on, warning]
+```
+
+This needs a release that includes `--preset` and `--fail-on`.
 
 A cross-language project (the tree-sitter engine, see
 [tree-sitter-engine.md](tree-sitter-engine.md)) can add `kotlin` (or

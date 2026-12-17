@@ -92,6 +92,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under `#[cfg(test)]` is checked. `arch-lint list-rules` (text and `--json`)
   and `arch-lint schema` cover the new table.
 
+- **`check --preset` and `check --fail-on` (#53).** A run can pick the
+  built-in rule set and the failure threshold on the command line, instead of
+  `preset` and `fail_on` in `arch-lint.toml`, with the precedence `check!()`
+  has (argument, then file, then default): a pre-push hook or a CI job can be
+  stricter than the file without a second configuration file. `[rules.*]`
+  tables and declarative rules apply as before, and the severity printed for
+  each violation does not change. `--preset` together with `--rules` is a
+  usage error, and the tree-sitter engine rejects both, as it does
+  `--baseline`. See "Stricter in one place" in `docs/cli.md`.
+
 ### Changed
 
 - **`no-error-swallowing` (AL003) now reports an `Err` handler that does
