@@ -3,14 +3,15 @@
 use crate::types::Severity;
 
 use super::config_dto::{
-    AcyclicDto, AllowDepDto, DeclarativeConfigDto, DenyAttrDto, IndependentDto, LayeringDto,
-    NamingDto, RequireAttrDto, RequireReturnDto, RequireUseDto, RestrictUseDto, ScopeDepDto,
-    ScopeDto,
+    AcyclicDto, AllowDepDto, DeclarativeConfigDto, DenyAttrDto, DenyCallDto, DenyReturnDto,
+    DenyTypeDto, IndependentDto, LayeringDto, NamingDto, RequireAttrDto, RequireReturnDto,
+    RequireUseDto, RestrictUseDto, ScopeDepDto, ScopeDto,
 };
 use super::model::{
-    Acyclic, AllowDep, AttrPattern, DeclarativeConfig, DenyAttr, GlobPattern, Independent,
-    ItemKind, Layering, ModelError, Naming, RegexPattern, RequireAttr, RequireReturn, RequireUse,
-    RestrictUse, Scope, ScopeDep, ScopeName, ScopeRef, UsePattern, VisibilityFilter,
+    Acyclic, AllowDep, AttrPattern, CallName, DeclarativeConfig, DenyAttr, DenyCall, DenyReturn,
+    DenyType, FnSelector, GlobPattern, Independent, ItemKind, Layering, ModelError, Naming,
+    RegexPattern, RequireAttr, RequireReturn, RequireUse, RestrictUse, Scope, ScopeDep, ScopeName,
+    ScopeRef, TypePosition, TypedNameMatcher, UsePattern, VisibilityFilter,
 };
 
 /// Errors during DTO → Domain conversion.
@@ -117,6 +118,24 @@ pub fn load(dto: DeclarativeConfigDto) -> Result<DeclarativeConfig, LoadError> {
         .map(convert_require_return)
         .collect::<Result<Vec<_>, _>>()?;
 
+    let deny_returns = dto
+        .deny_return
+        .into_iter()
+        .map(convert_deny_return)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let deny_types = dto
+        .deny_type
+        .into_iter()
+        .map(convert_deny_type)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let deny_calls = dto
+        .deny_call
+        .into_iter()
+        .map(convert_deny_call)
+        .collect::<Result<Vec<_>, _>>()?;
+
     let acyclics = dto
         .acyclic
         .into_iter()
@@ -148,6 +167,9 @@ pub fn load(dto: DeclarativeConfigDto) -> Result<DeclarativeConfig, LoadError> {
         .require_attrs(require_attrs)
         .namings(namings)
         .require_returns(require_returns)
+        .deny_returns(deny_returns)
+        .deny_types(deny_types)
+        .deny_calls(deny_calls)
         .acyclics(acyclics)
         .independents(independents)
         .allow_deps(allow_deps)
@@ -368,9 +390,30 @@ fn parse_visibility(value: &str, ctx: &str) -> Result<VisibilityFilter, LoadErro
     })
 }
 
-fn parse_regex(pattern: &str, ctx: &str) -> Result<RegexPattern, LoadError> {
+/// Parses the optional `on` list of positions, defaulting to every position.
+fn parse_type_positions(
+    on: Option<Vec<String>>,
+    ctx: &str,
+) -> Result<Vec<TypePosition>, LoadError> {
+    match on {
+        None => Ok(TypePosition::ALL.to_vec()),
+        Some(values) => values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                TypePosition::parse(v).map_err(|e| LoadError::Validation {
+                    context: format!("{ctx}.on[{i}]"),
+                    source: e,
+                })
+            })
+            .collect(),
+    }
+}
+
+/// Compiles the regex in the TOML key `field` (`pattern`, `names`, `types`).
+fn parse_regex(pattern: &str, ctx: &str, field: &str) -> Result<RegexPattern, LoadError> {
     RegexPattern::new(pattern).map_err(|e| LoadError::Validation {
-        context: format!("{ctx}.pattern"),
+        context: format!("{ctx}.{field}"),
         source: e,
     })
 }
@@ -414,7 +457,7 @@ fn convert_naming(dto: NamingDto) -> Result<Naming, LoadError> {
         context: format!("{ctx}.item"),
         source: e,
     })?;
-    let pattern = parse_regex(&dto.pattern, &ctx)?;
+    let pattern = parse_regex(&dto.pattern, &ctx, "pattern")?;
     let visibility = parse_visibility(&dto.visibility, &ctx)?;
     let severity = parse_severity(&dto.severity, &ctx)?;
 
@@ -434,7 +477,7 @@ fn convert_require_return(dto: RequireReturnDto) -> Result<RequireReturn, LoadEr
     let ctx = format!("require-return '{}'", dto.name);
     let scope = resolve_scope_ref(dto.scope, dto.files, &dto.name)?;
     let visibility = parse_visibility(&dto.visibility, &ctx)?;
-    let pattern = parse_regex(&dto.pattern, &ctx)?;
+    let pattern = parse_regex(&dto.pattern, &ctx, "pattern")?;
     let severity = parse_severity(&dto.severity, &ctx)?;
 
     Ok(
@@ -442,6 +485,77 @@ fn convert_require_return(dto: RequireReturnDto) -> Result<RequireReturn, LoadEr
             .with_visibility(visibility)
             .with_asyncness(dto.is_async),
     )
+}
+
+fn convert_deny_return(dto: DenyReturnDto) -> Result<DenyReturn, LoadError> {
+    let ctx = format!("deny-return '{}'", dto.name);
+    let scope = resolve_scope_ref(dto.scope, dto.files, &dto.name)?;
+    let visibility = parse_visibility(&dto.visibility, &ctx)?;
+    let pattern = parse_regex(&dto.pattern, &ctx, "pattern")?;
+    let severity = parse_severity(&dto.severity, &ctx)?;
+
+    Ok(
+        DenyReturn::new(dto.name, scope, pattern, dto.message, dto.doc, severity)
+            .with_selector(FnSelector::new(visibility, dto.is_async)),
+    )
+}
+
+fn convert_deny_type(dto: DenyTypeDto) -> Result<DenyType, LoadError> {
+    let ctx = format!("deny-type '{}'", dto.name);
+    let scope = resolve_scope_ref(dto.scope, dto.files, &dto.name)?;
+    let on = parse_type_positions(dto.on, &ctx)?;
+    let names = parse_regex(&dto.names, &ctx, "names")?;
+    let types = parse_regex(&dto.types, &ctx, "types")?;
+    let severity = parse_severity(&dto.severity, &ctx)?;
+
+    let matcher = TypedNameMatcher::new(on, names, types).map_err(|e| LoadError::Validation {
+        context: format!("{ctx}.on"),
+        source: e,
+    })?;
+    Ok(DenyType::new(
+        dto.name,
+        scope,
+        matcher,
+        dto.message,
+        dto.doc,
+        severity,
+    ))
+}
+
+/// Parses the names in the TOML key `field` (`macros` or `methods`).
+fn parse_call_names(names: &[String], ctx: &str, field: &str) -> Result<Vec<CallName>, LoadError> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            CallName::new(n).map_err(|e| LoadError::Validation {
+                context: format!("{ctx}.{field}[{i}]"),
+                source: e,
+            })
+        })
+        .collect()
+}
+
+fn convert_deny_call(dto: DenyCallDto) -> Result<DenyCall, LoadError> {
+    let ctx = format!("deny-call '{}'", dto.name);
+    let scope = resolve_scope_ref(dto.scope, dto.files, &dto.name)?;
+    let macros = parse_call_names(&dto.macros, &ctx, "macros")?;
+    let methods = parse_call_names(&dto.methods, &ctx, "methods")?;
+    let severity = parse_severity(&dto.severity, &ctx)?;
+
+    DenyCall::new(
+        dto.name,
+        scope,
+        macros,
+        methods,
+        dto.message,
+        dto.doc,
+        severity,
+    )
+    .map_err(|e| LoadError::Validation {
+        context: ctx,
+        source: e,
+    })
 }
 
 fn convert_acyclic(dto: AcyclicDto, index: usize) -> Result<Acyclic, LoadError> {
@@ -937,6 +1051,316 @@ message = "msg"
         assert!(err.contains("invalid regex"), "{err}");
     }
 
+    // -- [[deny-return]] --
+
+    #[test]
+    fn load_deny_return_reads_the_selector() {
+        let config = load_with_scopes(
+            r#"
+[[deny-return]]
+name = "no-string-errors"
+scope = "handler"
+visibility = "any"
+async = true
+pattern = "^Result<.*,\\s*String>$"
+message = "Return AppError, not String."
+
+[[deny-return]]
+name = "defaults"
+files = ["src/**"]
+pattern = "^String$"
+message = "msg"
+"#,
+        )
+        .unwrap();
+
+        let rules = config.deny_returns();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0].selector(),
+            FnSelector::new(VisibilityFilter::Any, Some(true))
+        );
+        assert!(rules[0].denies("Result<User, String>"));
+        assert!(!rules[0].denies("Result<User, AppError>"));
+        assert_eq!(rules[0].severity(), Severity::Error);
+        assert_eq!(
+            rules[1].selector(),
+            FnSelector::new(VisibilityFilter::Pub, None)
+        );
+        assert!(!config.is_empty());
+    }
+
+    #[test]
+    fn load_rejects_invalid_deny_return_regex() {
+        let result = load_with_scopes(
+            r#"
+[[deny-return]]
+name = "bad"
+scope = "handler"
+pattern = "Result<(.*"
+message = "msg"
+"#,
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("invalid regex"), "{err}");
+        assert!(err.contains("deny-return 'bad'.pattern"), "{err}");
+    }
+
+    #[test]
+    fn load_rejects_invalid_deny_return_visibility() {
+        let result = load_with_scopes(
+            r#"
+[[deny-return]]
+name = "bad"
+scope = "handler"
+visibility = "private"
+pattern = "^A$"
+message = "msg"
+"#,
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("deny-return 'bad'.visibility"), "{err}");
+        assert!(err.contains("unknown visibility `private`"), "{err}");
+    }
+
+    #[test]
+    fn load_rejects_unknown_deny_return_severity() {
+        let result = load_with_scopes(
+            r#"
+[[deny-return]]
+name = "bad"
+scope = "handler"
+pattern = "^A$"
+severity = "critical"
+message = "msg"
+"#,
+        );
+        assert!(matches!(result, Err(LoadError::UnknownSeverity { .. })));
+    }
+
+    // -- [[deny-type]] --
+
+    #[test]
+    fn load_deny_type_reads_the_matcher() {
+        let config = load_with_scopes(
+            r#"
+[[deny-type]]
+name = "typed-domain-values"
+scope = "domain"
+on = ["field", "param"]
+names = "^(id|kind|mode|status|state)$|_(id|kind|mode|status|state)$"
+types = "^(Option<)?&?(String|str)>?$"
+message = "parse it once at the boundary: an enum for a closed set, a newtype for an id."
+
+[[deny-type]]
+name = "fields-only"
+files = ["src/**"]
+on = ["field"]
+names = "^id$"
+types = "^String$"
+severity = "warning"
+message = "msg"
+"#,
+        )
+        .unwrap();
+
+        let rules = config.deny_types();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].matcher().on(), TypePosition::ALL);
+        assert!(rules[0].denies(TypePosition::Field, "status", "String"));
+        assert!(rules[0].denies(TypePosition::Param, "job_id", "&str"));
+        assert!(!rules[0].denies(TypePosition::Field, "note", "String"));
+        assert_eq!(rules[0].severity(), Severity::Error);
+        assert_eq!(rules[1].matcher().on(), [TypePosition::Field]);
+        assert_eq!(rules[1].severity(), Severity::Warning);
+        assert!(!config.is_empty());
+    }
+
+    #[test]
+    fn load_deny_type_checks_both_positions_when_on_is_omitted() {
+        let config = load_with_scopes(
+            r#"
+[[deny-type]]
+name = "both"
+scope = "domain"
+names = "^id$"
+types = "^String$"
+message = "msg"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.deny_types()[0].matcher().on(), TypePosition::ALL);
+    }
+
+    #[test]
+    fn load_rejects_invalid_deny_type_regex_at_the_key_that_holds_it() {
+        for (names, types, key) in [
+            ("(unclosed", "^String$", "names"),
+            ("^id$", "unclosed(", "types"),
+        ] {
+            let result = load_with_scopes(&format!(
+                "[[deny-type]]\nname = \"bad\"\nscope = \"domain\"\nnames = \"{names}\"\ntypes = \"{types}\"\nmessage = \"msg\"\n"
+            ));
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("invalid regex"), "{err}");
+            assert!(err.contains(&format!("deny-type 'bad'.{key}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn load_rejects_an_empty_deny_type_regex() {
+        let result = load_with_scopes(
+            r#"
+[[deny-type]]
+name = "bad"
+scope = "domain"
+names = ""
+types = "^String$"
+message = "msg"
+"#,
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("deny-type 'bad'.names"), "{err}");
+    }
+
+    #[test]
+    fn load_rejects_an_unknown_deny_type_position() {
+        let result = load_with_scopes(
+            r#"
+[[deny-type]]
+name = "bad"
+scope = "domain"
+on = ["field", "return"]
+names = "^id$"
+types = "^String$"
+message = "msg"
+"#,
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("deny-type 'bad'.on[1]"), "{err}");
+        assert!(err.contains("unknown type position `return`"), "{err}");
+    }
+
+    #[test]
+    fn load_rejects_an_empty_deny_type_position_list() {
+        let result = load_with_scopes(
+            r#"
+[[deny-type]]
+name = "bad"
+scope = "domain"
+on = []
+names = "^id$"
+types = "^String$"
+message = "msg"
+"#,
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("deny-type 'bad'.on"), "{err}");
+        assert!(err.contains("at least one position"), "{err}");
+    }
+
+    #[test]
+    fn load_rejects_unknown_deny_type_severity() {
+        let result = load_with_scopes(
+            r#"
+[[deny-type]]
+name = "bad"
+scope = "domain"
+names = "^id$"
+types = "^String$"
+severity = "critical"
+message = "msg"
+"#,
+        );
+        assert!(matches!(result, Err(LoadError::UnknownSeverity { .. })));
+    }
+
+    // -- [[deny-call]] --
+
+    #[test]
+    fn load_deny_call_reads_both_lists() {
+        use crate::declarative::model::CallKind;
+
+        let config = load_with_scopes(
+            r#"
+[[deny-call]]
+name = "domain-is-silent"
+scope = "domain"
+macros = ["println", "eprintln", "dbg"]
+methods = ["block_on"]
+message = "The domain does not print or block."
+
+[[deny-call]]
+name = "methods-only"
+files = ["src/**"]
+methods = ["unwrap"]
+severity = "warning"
+message = "msg"
+"#,
+        )
+        .unwrap();
+
+        let rules = config.deny_calls();
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].denies(CallKind::Macro, "println"));
+        assert!(rules[0].denies(CallKind::Macro, "dbg"));
+        assert!(rules[0].denies(CallKind::Method, "block_on"));
+        assert!(!rules[0].denies(CallKind::Method, "println"));
+        assert_eq!(rules[0].severity(), Severity::Error);
+        assert!(rules[1].macros().is_empty());
+        assert!(rules[1].denies(CallKind::Method, "unwrap"));
+        assert_eq!(rules[1].severity(), Severity::Warning);
+        assert!(!config.is_empty());
+    }
+
+    #[test]
+    fn load_rejects_a_deny_call_with_neither_list() {
+        let result = load_with_scopes(
+            r#"
+[[deny-call]]
+name = "empty"
+scope = "domain"
+message = "msg"
+"#,
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("deny-call 'empty'"), "{err}");
+        assert!(err.contains("at least one name"), "{err}");
+    }
+
+    #[test]
+    fn load_rejects_a_call_name_that_is_not_an_identifier_at_its_place() {
+        for (macros, methods, place) in [
+            ("[\"println!\"]", "[]", "macros[0]"),
+            ("[\"dbg\", \"std::println\"]", "[]", "macros[1]"),
+            ("[]", "[\".block_on\"]", "methods[0]"),
+            ("[]", "[\"\"]", "methods[0]"),
+            ("[]", "[\"r#try\"]", "methods[0]"),
+        ] {
+            let result = load_with_scopes(&format!(
+                "[[deny-call]]\nname = \"bad\"\nscope = \"domain\"\nmacros = {macros}\nmethods = {methods}\nmessage = \"msg\"\n"
+            ));
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(&format!("deny-call 'bad'.{place}")), "{err}");
+            assert!(err.contains("invalid call name"), "{err}");
+        }
+    }
+
+    #[test]
+    fn load_rejects_unknown_deny_call_severity() {
+        let result = load_with_scopes(
+            r#"
+[[deny-call]]
+name = "bad"
+scope = "domain"
+macros = ["println"]
+severity = "critical"
+message = "msg"
+"#,
+        );
+        assert!(matches!(result, Err(LoadError::UnknownSeverity { .. })));
+    }
+
     #[test]
     fn load_rejects_empty_attr_pattern() {
         let result = load_with_scopes(
@@ -974,6 +1398,9 @@ message = "msg"
             "[[require-attr]]\nname = \"x\"\nscope = \"nope\"\nattrs = [\"tracing::instrument\"]\nmessage = \"m\"\n",
             "[[naming]]\nname = \"x\"\nscope = \"nope\"\nitem = \"struct\"\npattern = \"^A$\"\nmessage = \"m\"\n",
             "[[require-return]]\nname = \"x\"\nscope = \"nope\"\npattern = \"^A$\"\nmessage = \"m\"\n",
+            "[[deny-return]]\nname = \"x\"\nscope = \"nope\"\npattern = \"^A$\"\nmessage = \"m\"\n",
+            "[[deny-type]]\nname = \"x\"\nscope = \"nope\"\nnames = \"^id$\"\ntypes = \"^A$\"\nmessage = \"m\"\n",
+            "[[deny-call]]\nname = \"x\"\nscope = \"nope\"\nmacros = [\"println\"]\nmessage = \"m\"\n",
         ] {
             let result = load_with_scopes(section);
             assert!(

@@ -18,7 +18,7 @@ use quote::ToTokens;
 use syn::spanned::Spanned;
 
 use crate::context::FileContext;
-use crate::declarative::model::ItemKind;
+use crate::declarative::model::{ItemKind, TypePosition};
 use crate::types::{Location, Severity, Violation};
 
 mod acyclic;
@@ -27,6 +27,9 @@ mod allow_scope;
 mod binding_walk;
 mod collect;
 mod deny_attr;
+mod deny_call;
+mod deny_return;
+mod deny_type;
 mod graph_suppress;
 mod independent;
 mod layering;
@@ -47,6 +50,9 @@ pub(crate) use suppress::{missing_reason_violation, Decision, Suppressions};
 pub use acyclic::AcyclicRule;
 pub use allow_dep::AllowDepRule;
 pub use deny_attr::DenyAttrRule;
+pub use deny_call::DenyCallRule;
+pub use deny_return::DenyReturnRule;
+pub use deny_type::DenyTypeRule;
 pub use independent::IndependentRule;
 pub use layering::LayeringRule;
 pub use naming::NamingRule;
@@ -217,7 +223,7 @@ fn is_relative_path(path: &str) -> bool {
 // Item walking (shared by the item-level rules)
 // ────────────────────────────────────────────
 
-/// One item seen by the attribute / naming / return-type rules.
+/// One item seen by the attribute / naming / return-type / type rules.
 pub(crate) struct ItemView<'ast> {
     /// What kind of item this is.
     pub(crate) kind: ItemKind,
@@ -231,8 +237,101 @@ pub(crate) struct ItemView<'ast> {
     pub(crate) attrs: &'ast [syn::Attribute],
     /// Whether the item is publicly reachable (see [`walk_items`]).
     pub(crate) is_pub: bool,
+    /// The part of the item that declares types.
+    pub(crate) shape: ItemShape<'ast>,
+}
+
+/// The part of an item that declares types.
+#[derive(Clone, Copy)]
+pub(crate) enum ItemShape<'ast> {
+    /// A function: its signature.
+    Fn(&'ast syn::Signature),
+    /// A struct: its fields.
+    Struct(&'ast syn::Fields),
+    /// An enum: its variants.
+    Enum(&'ast syn::punctuated::Punctuated<syn::Variant, syn::Token![,]>),
+    /// A union: its fields.
+    Union(&'ast syn::FieldsNamed),
+    /// Nothing the type rules read.
+    Other,
+}
+
+/// A named, typed value an item declares: a field or a parameter.
+pub(crate) struct TypedName<'ast> {
+    /// Where it is declared.
+    pub(crate) position: TypePosition,
+    /// The enum variant it is a field of, if any.
+    pub(crate) variant: Option<&'ast syn::Ident>,
+    /// Its name.
+    pub(crate) ident: &'ast syn::Ident,
+    /// Its type, as written.
+    pub(crate) ty: &'ast syn::Type,
+}
+
+impl<'ast> ItemView<'ast> {
     /// The signature, for functions.
-    pub(crate) sig: Option<&'ast syn::Signature>,
+    pub(crate) fn sig(&self) -> Option<&'ast syn::Signature> {
+        match self.shape {
+            ItemShape::Fn(sig) => Some(sig),
+            _ => None,
+        }
+    }
+
+    /// Every named field or parameter the item declares, in source order.
+    ///
+    /// This is the one place that decides what is a named, typed value: the
+    /// named fields of a struct, a union and an enum variant, and the
+    /// parameters of a function that are a plain name. A tuple struct's fields,
+    /// `self` and a parameter that destructures a pattern have no name to
+    /// match, so they are not listed.
+    pub(crate) fn typed_names(&self) -> Vec<TypedName<'ast>> {
+        let mut names = Vec::new();
+        match self.shape {
+            ItemShape::Fn(sig) => {
+                for arg in &sig.inputs {
+                    let syn::FnArg::Typed(typed) = arg else {
+                        continue;
+                    };
+                    let syn::Pat::Ident(pat) = &*typed.pat else {
+                        continue;
+                    };
+                    names.push(TypedName {
+                        position: TypePosition::Param,
+                        variant: None,
+                        ident: &pat.ident,
+                        ty: &typed.ty,
+                    });
+                }
+            }
+            ItemShape::Struct(fields) => push_fields(&mut names, fields.iter(), None),
+            ItemShape::Union(fields) => push_fields(&mut names, fields.named.iter(), None),
+            ItemShape::Enum(variants) => {
+                for variant in variants {
+                    push_fields(&mut names, variant.fields.iter(), Some(&variant.ident));
+                }
+            }
+            ItemShape::Other => {}
+        }
+        names
+    }
+}
+
+/// Pushes the named fields among `fields`; a field with no name is skipped.
+fn push_fields<'ast>(
+    names: &mut Vec<TypedName<'ast>>,
+    fields: impl Iterator<Item = &'ast syn::Field>,
+    variant: Option<&'ast syn::Ident>,
+) {
+    for field in fields {
+        if let Some(ident) = &field.ident {
+            names.push(TypedName {
+                position: TypePosition::Field,
+                variant,
+                ident,
+                ty: &field.ty,
+            });
+        }
+    }
 }
 
 fn is_public(vis: &syn::Visibility) -> bool {
@@ -267,7 +366,7 @@ pub(crate) fn walk_items<'ast>(
                 &i.ident,
                 &i.attrs,
                 is_public(&i.vis),
-                None,
+                ItemShape::Struct(&i.fields),
             ),
             syn::Item::Enum(i) => emit_named(
                 f,
@@ -276,7 +375,7 @@ pub(crate) fn walk_items<'ast>(
                 &i.ident,
                 &i.attrs,
                 is_public(&i.vis),
-                None,
+                ItemShape::Enum(&i.variants),
             ),
             syn::Item::Union(i) => emit_named(
                 f,
@@ -285,7 +384,7 @@ pub(crate) fn walk_items<'ast>(
                 &i.ident,
                 &i.attrs,
                 is_public(&i.vis),
-                None,
+                ItemShape::Union(&i.fields),
             ),
             syn::Item::Fn(i) => emit_named(
                 f,
@@ -294,7 +393,7 @@ pub(crate) fn walk_items<'ast>(
                 &i.sig.ident,
                 &i.attrs,
                 is_public(&i.vis),
-                Some(&i.sig),
+                ItemShape::Fn(&i.sig),
             ),
             syn::Item::Type(i) => emit_named(
                 f,
@@ -303,7 +402,7 @@ pub(crate) fn walk_items<'ast>(
                 &i.ident,
                 &i.attrs,
                 is_public(&i.vis),
-                None,
+                ItemShape::Other,
             ),
             syn::Item::Const(i) => emit_named(
                 f,
@@ -312,7 +411,7 @@ pub(crate) fn walk_items<'ast>(
                 &i.ident,
                 &i.attrs,
                 is_public(&i.vis),
-                None,
+                ItemShape::Other,
             ),
             syn::Item::Static(i) => emit_named(
                 f,
@@ -321,7 +420,7 @@ pub(crate) fn walk_items<'ast>(
                 &i.ident,
                 &i.attrs,
                 is_public(&i.vis),
-                None,
+                ItemShape::Other,
             ),
             syn::Item::Mod(i) => emit_named(
                 f,
@@ -330,7 +429,7 @@ pub(crate) fn walk_items<'ast>(
                 &i.ident,
                 &i.attrs,
                 is_public(&i.vis),
-                None,
+                ItemShape::Other,
             ),
             syn::Item::Trait(i) => emit_trait(i, scopes, f),
             syn::Item::Impl(i) => emit_impl(i, scopes, f),
@@ -379,7 +478,7 @@ fn emit_trait<'ast>(
         &item.ident,
         &item.attrs,
         is_public(&item.vis),
-        None,
+        ItemShape::Other,
     );
 }
 
@@ -399,7 +498,7 @@ fn walk_trait_items<'ast>(
                 &m.sig.ident,
                 &m.attrs,
                 trait_is_pub,
-                Some(&m.sig),
+                ItemShape::Fn(&m.sig),
             ),
             syn::TraitItem::Const(c) => {
                 emit_named(
@@ -409,7 +508,7 @@ fn walk_trait_items<'ast>(
                     &c.ident,
                     &c.attrs,
                     trait_is_pub,
-                    None,
+                    ItemShape::Other,
                 );
             }
             syn::TraitItem::Type(t) => {
@@ -420,7 +519,7 @@ fn walk_trait_items<'ast>(
                     &t.ident,
                     &t.attrs,
                     trait_is_pub,
-                    None,
+                    ItemShape::Other,
                 );
             }
             _ => {}
@@ -443,7 +542,7 @@ fn emit_impl<'ast>(
             span: item.self_ty.span(),
             attrs: &item.attrs,
             is_pub: true,
-            sig: None,
+            shape: ItemShape::Other,
         },
         scopes,
     );
@@ -465,7 +564,7 @@ fn walk_impl_items<'ast>(
                 &m.sig.ident,
                 &m.attrs,
                 is_trait_impl || is_public(&m.vis),
-                Some(&m.sig),
+                ItemShape::Fn(&m.sig),
             ),
             syn::ImplItem::Const(c) => emit_named(
                 f,
@@ -474,7 +573,7 @@ fn walk_impl_items<'ast>(
                 &c.ident,
                 &c.attrs,
                 is_trait_impl || is_public(&c.vis),
-                None,
+                ItemShape::Other,
             ),
             syn::ImplItem::Type(t) => emit_named(
                 f,
@@ -483,7 +582,7 @@ fn walk_impl_items<'ast>(
                 &t.ident,
                 &t.attrs,
                 is_trait_impl || is_public(&t.vis),
-                None,
+                ItemShape::Other,
             ),
             _ => {}
         }
@@ -497,7 +596,7 @@ fn emit_named<'ast>(
     ident: &'ast syn::Ident,
     attrs: &'ast [syn::Attribute],
     is_pub: bool,
-    sig: Option<&'ast syn::Signature>,
+    shape: ItemShape<'ast>,
 ) {
     f(
         &ItemView {
@@ -507,7 +606,7 @@ fn emit_named<'ast>(
             span: ident.span(),
             attrs,
             is_pub,
-            sig,
+            shape,
         },
         scopes,
     );
@@ -538,24 +637,36 @@ pub(crate) fn render_attr(attr: &syn::Attribute) -> (String, Vec<String>) {
     (path, derives)
 }
 
-/// Normalizes a `ToTokens` rendering: no spaces around `<`, `>` and `::`,
-/// exactly one space after `,`.
+/// Normalizes a `ToTokens` rendering: no spaces around `<`, `>` and `::`, none
+/// after `&`, exactly one space after `,`, and no `,` before a closing `>`
+/// (`rustfmt` ends the type arguments it folds over several lines with one).
+/// A one-element tuple `(A,)` is left as it is.
+///
+/// Every type a rule matches or reports goes through here, so the same type is
+/// one string for every rule.
 pub(crate) fn normalize_rendered(raw: &str) -> String {
     let mut s = raw.replace(" ::", "::").replace(":: ", "::");
     s = s.replace(" <", "<").replace("< ", "<");
     s = s.replace(" >", ">").replace("> ", ">");
+    s = s.replace("& ", "&");
     s = s.replace(" ,", ",").replace(", ", ",").replace(',', ", ");
+    s = s.replace(", >", ">");
     while s.contains("  ") {
         s = s.replace("  ", " ");
     }
     s.trim().to_string()
 }
 
+/// Renders a type as it is written, normalized for matching.
+pub(crate) fn render_type(ty: &syn::Type) -> String {
+    normalize_rendered(&ty.to_token_stream().to_string())
+}
+
 /// Renders a function's return type: `()` when there is none.
 pub(crate) fn render_return_type(sig: &syn::Signature) -> String {
     match &sig.output {
         syn::ReturnType::Default => "()".to_string(),
-        syn::ReturnType::Type(_, ty) => normalize_rendered(&ty.to_token_stream().to_string()),
+        syn::ReturnType::Type(_, ty) => render_type(ty),
     }
 }
 
@@ -792,6 +903,55 @@ mod tests {
     }
 
     #[test]
+    fn normalize_rendered_joins_a_reference_to_its_type() {
+        assert_eq!(normalize_rendered("& str"), "&str");
+        assert_eq!(normalize_rendered("& 'static str"), "&'static str");
+        assert_eq!(normalize_rendered("& mut T"), "&mut T");
+        assert_eq!(normalize_rendered("& & str"), "&&str");
+        assert_eq!(
+            normalize_rendered("Result < Vec < u8 > , & str >"),
+            "Result<Vec<u8>, &str>"
+        );
+    }
+
+    #[test]
+    fn normalize_rendered_drops_the_comma_before_a_closing_angle() {
+        assert_eq!(
+            normalize_rendered("Result < User , String , >"),
+            "Result<User, String>"
+        );
+        assert_eq!(
+            normalize_rendered("Result < Vec < u8 > , AppError , >"),
+            "Result<Vec<u8>, AppError>"
+        );
+    }
+
+    #[test]
+    fn normalize_rendered_leaves_a_one_element_tuple_alone() {
+        assert_eq!(normalize_rendered("(A ,)"), "(A, )");
+    }
+
+    #[test]
+    fn render_return_type_renders_references_without_a_space() {
+        for (code, expected) in [
+            ("fn f() -> &str { todo!() }", "&str"),
+            ("fn f() -> &'static str { todo!() }", "&'static str"),
+            ("fn f() -> &mut T { todo!() }", "&mut T"),
+            ("fn f() -> Result<T, &str> { todo!() }", "Result<T, &str>"),
+        ] {
+            let item: syn::ItemFn = syn::parse_str(code).unwrap();
+            assert_eq!(render_return_type(&item.sig), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn render_return_type_ignores_how_rustfmt_folds_the_type() {
+        let item: syn::ItemFn =
+            syn::parse_str("fn f() -> Result<\n    User,\n    String,\n> { todo!() }").unwrap();
+        assert_eq!(render_return_type(&item.sig), "Result<User, String>");
+    }
+
+    #[test]
     fn render_return_type_normalizes_generic_args() {
         let item: syn::ItemFn =
             syn::parse_str("fn f() -> Result<Vec<u8>, AppError> { todo!() }").unwrap();
@@ -799,6 +959,80 @@ mod tests {
 
         let unit: syn::ItemFn = syn::parse_str("fn f() {}").unwrap();
         assert_eq!(render_return_type(&unit.sig), "()");
+    }
+
+    // ── typed_names ──
+
+    /// What `typed_names` lists for every item of `code`, one string each:
+    /// the position, the name (`Variant.field` for an enum) and the type.
+    fn typed_names_of(code: &str) -> Vec<String> {
+        let file = parse_file(code);
+        let mut scopes = Suppressions::new("deny-type", "ALD013", []);
+        let mut listed = Vec::new();
+        walk_items(&file.items, &mut scopes, &mut |view, _| {
+            for typed in view.typed_names() {
+                let name = match typed.variant {
+                    Some(variant) => format!("{variant}.{}", typed.ident),
+                    None => typed.ident.to_string(),
+                };
+                listed.push(format!(
+                    "{} {name}: {}",
+                    typed.position,
+                    render_type(typed.ty)
+                ));
+            }
+        });
+        listed
+    }
+
+    #[test]
+    fn typed_names_lists_the_named_fields_of_a_struct_and_a_union() {
+        assert_eq!(
+            typed_names_of("struct S { a: String, b: &'static str }\nunion U { x: u32 }"),
+            ["field a: String", "field b: &'static str", "field x: u32"]
+        );
+    }
+
+    #[test]
+    fn typed_names_skips_what_has_no_name_to_match() {
+        let tuple_and_unit = typed_names_of("struct S(String, u32);\nstruct U;");
+        assert!(tuple_and_unit.is_empty());
+
+        let not_declaring_names = typed_names_of("const A: &str = \"\";\ntype T = String;");
+        assert!(not_declaring_names.is_empty());
+    }
+
+    #[test]
+    fn typed_names_lists_the_named_fields_of_every_enum_variant() {
+        let code = "enum E { Unit, Tuple(String), Named { id: String, n: u8 } }";
+        assert_eq!(
+            typed_names_of(code),
+            ["field Named.id: String", "field Named.n: u8"]
+        );
+    }
+
+    #[test]
+    fn typed_names_lists_the_plain_parameters_of_a_function() {
+        let code = "fn f(a: String, mut b: Vec<u8>, (c, d): (u8, u8), _: u8) {}\n\
+                    impl S {\n    fn m(&self, e: &str) {}\n}\n\
+                    trait T {\n    fn t(f: u8);\n}";
+        assert_eq!(
+            typed_names_of(code),
+            [
+                "param a: String",
+                "param b: Vec<u8>",
+                "param e: &str",
+                "param f: u8",
+            ]
+        );
+    }
+
+    #[test]
+    fn typed_names_does_not_enter_function_bodies() {
+        assert_eq!(
+            typed_names_of("fn f(a: u8) {\n    struct S { b: u8 }\n    fn g(c: u8) {}\n}"),
+            ["param a: u8"]
+        );
     }
 
     #[test]

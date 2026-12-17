@@ -46,6 +46,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of an accepted call is still visited: `result.ok().unwrap_or(x)` still
   reports the `.ok()`.
 
+- **`[[deny-return]]` (ALD012) (#51)**: reports a function whose return type
+  matches a regex. It is the deny half of `[[require-return]]` (ALD008) and
+  takes the same keys (`name`, `scope` / `files`, `visibility`, `async`,
+  `pattern`, `message`, `doc`, `severity`), so a ban such as "no handler
+  returns `Result<_, String>`" no longer has to be written as a
+  `[[require-return]]` pattern that lists what is allowed. The message names the
+  function, its return type and the pattern that denied it. A type alias is
+  not resolved. `arch-lint list-rules` (text and `--json`) and `arch-lint
+  schema` cover the new table, and `[[require-return]]` and `[[deny-return]]`
+  now select their functions through one public type,
+  `declarative::model::FnSelector` (`RequireReturn` keeps its `visibility`,
+  `asyncness` and `matches_asyncness` methods and gains `selector`).
+- **`[[deny-type]]` (ALD013) (#47)**: reports a named field or parameter whose
+  name matches the `names` regex and whose type matches the `types` regex, so
+  "an `id`, a `status` or a `kind` is not a bare `String`" is one block.
+  `on` limits it to `field` (a named field of a `struct`, a `union` or an `enum`
+  variant) or `param` (a named parameter of a function, an `impl` method or a
+  `trait` method) and defaults to both. A tuple struct's field, `self` and a
+  parameter that destructures a pattern have no name and are not looked at,
+  so `struct JobId(String);` is the way out of the rule. The type is rendered
+  as a return type is and compared as written: a type alias is not resolved.
+  The message names the field or parameter, its owner and its type. A
+  `#[arch_lint::allow(..)]` goes on the item (rustc accepts none on a field),
+  and an `allow` comment on the line of the name or the line above it. A
+  regex error in `names` or `types` is a config error (exit 2) that names the
+  key. `arch-lint list-rules` (text and `--json`) and `arch-lint schema` cover
+  the new table.
+- **`[[deny-call]]` (ALD014) (#52)**: reports a call of a macro or a method
+  whose name is on a list, which `[[restrict-use]]` cannot do because neither is
+  a path it looks at: "the domain does not print" (`macros = ["println", "dbg"]`)
+  or "handlers do not block" (`methods = ["block_on"]`). At least one of
+  `macros` and `methods` is required, and each name is one identifier, written
+  without the `!` or a path (`"println"`, not `"println!"`); anything else is a
+  config error (exit 2) that names the entry. A macro is matched on the last
+  segment of its path, so `println!` and `std::println!` both match, and is
+  reported there, wherever it is written. A method is matched on its name alone
+  and reported at it, so a method of that name on any type is reported: list
+  only distinctive names. The inside of a macro is not read, a macro imported
+  under another name is not matched, and a function called by its path stays
+  with `[[restrict-use]]`. It is suppressed like `[[restrict-use]]`: an
+  `#[arch_lint::allow(..)]` on an enclosing `mod`, free `fn`, `impl` or `trait`,
+  or an `allow` comment on the line of the call or the line above it; an
+  attribute on a method inside an `impl` or `trait` does not cover it. Code
+  under `#[cfg(test)]` is checked. `arch-lint list-rules` (text and `--json`)
+  and `arch-lint schema` cover the new table.
+
 ### Changed
 
 - **`no-error-swallowing` (AL003) now reports an `Err` handler that does
@@ -70,6 +116,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   builder methods are unaffected, and `NoSilentResultDrop` has a new builder
   method `allow_unwrap_or(bool)`.
 
+- **A reference type is rendered as `&str`, not `& str`, and a trailing `,`
+  before a closing `>` is dropped (#51).** The return type that
+  `[[require-return]]` (ALD008) matches and the self type of an `impl` that
+  `[[deny-attr]]` (ALD005) and `[[require-attr]]` (ALD006) report are now
+  written the way the docs say: no space after `&`, so `& 'static str` is now
+  `&'static str` and `& mut T` is now `&mut T`, and `Result<User, String, >` (the
+  type arguments `rustfmt` folds over several lines end with a `,`) is
+  `Result<User, String>`, so a pattern no longer misses it. A `[[require-return]]`
+  pattern written with `& str` is to be rewritten as `&str`. The messages of
+  ALD005, ALD006 and ALD008 change when the type has a `&` or such a trailing
+  `,`, and a baseline matches violations by message, so those entries have to
+  be written again (`check --baseline <file> --update-baseline`).
 - **The crates' `homepage` is now the project site, https://ynishi.github.io/arch-lint/ (#43).**
   crates.io and docs.rs link to the site instead of the repository; the
   repository stays linked as `repository`.

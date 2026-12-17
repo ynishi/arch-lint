@@ -4,14 +4,14 @@ use anyhow::{Context, Result};
 use arch_lint_rules::{all_rules, rule_option_schemas};
 use serde_json::{Map, Value};
 
-/// One declarative rule (`ALD001`-`ALD011`), as shown by `list-rules`.
+/// One declarative rule (`ALD001`-`ALD014`), as shown by `list-rules`.
 ///
 /// `table` is the TOML section name (`[[<table>]]`) and the matching key
 /// under `properties` in the generated `arch-lint.toml` schema (see
 /// `arch_lint::schema::config_json_schema`), so `options` can be pulled from
 /// there rather than hand-written. `ALD009` (`acyclic`), `ALD010`
 /// (`independent`) and `ALD011` (`allow-dep`) are the three project-wide
-/// rules of the eleven — each computed once over the `ScopeGraph` rather
+/// rules of the fourteen — each computed once over the `ScopeGraph` rather
 /// than once per file — which only affects their description, not how they
 /// are presented here.
 struct DeclarativeRuleInfo {
@@ -87,6 +87,24 @@ const DECLARATIVE_RULES: &[DeclarativeRuleInfo] = &[
         name: "allow-dep",
         description: "Project-wide: forbid a scope from depending on anything outside an explicit allow-list",
         table: "allow-dep",
+    },
+    DeclarativeRuleInfo {
+        code: "ALD012",
+        name: "deny-return",
+        description: "Forbid functions to return a type matching a regex",
+        table: "deny-return",
+    },
+    DeclarativeRuleInfo {
+        code: "ALD013",
+        name: "deny-type",
+        description: "Forbid fields and parameters of a matching name and type",
+        table: "deny-type",
+    },
+    DeclarativeRuleInfo {
+        code: "ALD014",
+        name: "deny-call",
+        description: "Forbid calls of listed macros and methods, matched by name",
+        table: "deny-call",
     },
 ];
 
@@ -297,7 +315,7 @@ fn print_json() -> Result<()> {
     Ok(())
 }
 
-/// The JSON entry for one declarative rule (`ALD001`-`ALD011`), shaped like
+/// The JSON entry for one declarative rule (`ALD001`-`ALD014`), shaped like
 /// the built-in rule entries: `code`, `name`, `description`, `options`, plus
 /// `table` naming which `[[<table>]]` these are the fields of (so a reader
 /// does not mistake them for `[rules.<name>]` keys, which is what `options`
@@ -414,8 +432,8 @@ mod tests {
 
     /// N8: `DECLARATIVE_RULES` is hand-written, so a config enabling every
     /// table is built once here and fed through the real rule factories
-    /// (`create_rules` for the eight per-file kinds, `create_project_rules`
-    /// for `[[acyclic]]`) — if the two ever drift, this fails instead of
+    /// (`create_rules` for the per-file kinds, `create_project_rules` for the
+    /// project-wide ones) — if the two ever drift, this fails instead of
     /// `list-rules` silently going stale.
     #[test]
     fn declarative_rules_table_matches_the_real_rule_registry() {
@@ -473,6 +491,25 @@ message = "m"
 name = "rr"
 scope = "domain"
 pattern = "^Result"
+message = "m"
+
+[[deny-return]]
+name = "dr"
+scope = "domain"
+pattern = "^String$"
+message = "m"
+
+[[deny-type]]
+name = "dt"
+scope = "domain"
+names = "^id$"
+types = "^String$"
+message = "m"
+
+[[deny-call]]
+name = "dc"
+scope = "domain"
+macros = ["println"]
 message = "m"
 
 [[acyclic]]

@@ -6,14 +6,16 @@
 //! # Layout
 //!
 //! - Validated newtypes shared by every rule kind ([`ScopeName`],
-//!   [`GlobPattern`], [`UsePattern`], [`RegexPattern`], [`AttrPattern`]) and
-//!   the item selectors ([`ItemKind`], [`VisibilityFilter`]).
+//!   [`GlobPattern`], [`UsePattern`], [`RegexPattern`], [`AttrPattern`],
+//!   [`CallName`]) and the item selectors ([`ItemKind`], [`VisibilityFilter`],
+//!   [`FnSelector`], [`TypePosition`], [`TypedNameMatcher`], [`CallKind`]).
 //! - [`Scope`] / [`ScopeRef`] — named file scopes and references to them.
 //! - One entity per rule kind: [`RestrictUse`] (ALD001), [`RequireUse`]
 //!   (ALD002), [`ScopeDep`] (ALD003), [`Layering`] (ALD004), [`DenyAttr`]
 //!   (ALD005), [`RequireAttr`] (ALD006), [`Naming`] (ALD007),
 //!   [`RequireReturn`] (ALD008), [`Acyclic`] (ALD009), [`Independent`]
-//!   (ALD010) and [`AllowDep`] (ALD011).
+//!   (ALD010), [`AllowDep`] (ALD011), [`DenyReturn`] (ALD012),
+//!   [`DenyType`] (ALD013) and [`DenyCall`] (ALD014).
 //! - [`DeclarativeConfig`] / [`DeclarativeConfigBuilder`] — the aggregate
 //!   root, which validates cross-references between rules and scopes.
 //!
@@ -24,6 +26,9 @@ mod acyclic;
 mod allow_dep;
 mod attr;
 mod config;
+mod deny_call;
+mod deny_return;
+mod deny_type;
 mod independent;
 mod item;
 mod layering;
@@ -39,8 +44,11 @@ pub use acyclic::Acyclic;
 pub use allow_dep::AllowDep;
 pub use attr::{DenyAttr, RequireAttr};
 pub use config::{DeclarativeConfig, DeclarativeConfigBuilder};
+pub use deny_call::{CallKind, DenyCall};
+pub use deny_return::DenyReturn;
+pub use deny_type::{DenyType, TypePosition, TypedNameMatcher};
 pub use independent::Independent;
-pub use item::{ItemKind, VisibilityFilter};
+pub use item::{FnSelector, ItemKind, VisibilityFilter};
 pub use layering::Layering;
 pub use naming::Naming;
 pub use require_return::RequireReturn;
@@ -48,7 +56,7 @@ pub use require_use::RequireUse;
 pub use restrict_use::RestrictUse;
 pub use scope::{Scope, ScopeRef};
 pub use scope_dep::ScopeDep;
-pub use vocab::{AttrPattern, GlobPattern, RegexPattern, ScopeName, UsePattern};
+pub use vocab::{AttrPattern, CallName, GlobPattern, RegexPattern, ScopeName, UsePattern};
 
 /// Errors in domain model construction.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -132,6 +140,32 @@ pub enum ModelError {
         /// The invalid value.
         value: String,
     },
+
+    /// A type position is not one of the supported values.
+    #[error("unknown type position `{value}`, expected: {allowed}")]
+    InvalidTypePosition {
+        /// The invalid value.
+        value: String,
+        /// The accepted values, comma separated.
+        allowed: String,
+    },
+
+    /// A `[[deny-type]]` block lists no position to check.
+    #[error("deny-type `on` must list at least one position")]
+    EmptyTypePositions,
+
+    /// A macro or method name is not one identifier.
+    #[error(
+        "invalid call name `{value}`: expected one identifier, without `!`, `::`, `#` or spaces"
+    )]
+    InvalidCallName {
+        /// The invalid name.
+        value: String,
+    },
+
+    /// A `[[deny-call]]` block lists neither a macro nor a method.
+    #[error("deny-call needs at least one name in `macros` or `methods`")]
+    EmptyDenyCall,
 
     /// A layering has fewer than two layers.
     #[error("layering `order` needs at least 2 scopes, got {count}")]

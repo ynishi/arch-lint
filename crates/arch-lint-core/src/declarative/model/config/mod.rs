@@ -9,8 +9,9 @@ mod builder;
 pub use builder::DeclarativeConfigBuilder;
 
 use super::{
-    Acyclic, AllowDep, DenyAttr, Independent, Layering, ModelError, Naming, RequireAttr,
-    RequireReturn, RequireUse, RestrictUse, Scope, ScopeDep, ScopeName, ScopeRef,
+    Acyclic, AllowDep, DenyAttr, DenyCall, DenyReturn, DenyType, Independent, Layering, ModelError,
+    Naming, RequireAttr, RequireReturn, RequireUse, RestrictUse, Scope, ScopeDep, ScopeName,
+    ScopeRef,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -33,6 +34,9 @@ pub struct DeclarativeConfig {
     acyclics: Vec<Acyclic>,
     independents: Vec<Independent>,
     allow_deps: Vec<AllowDep>,
+    deny_returns: Vec<DenyReturn>,
+    deny_types: Vec<DenyType>,
+    deny_calls: Vec<DenyCall>,
 }
 
 impl DeclarativeConfig {
@@ -78,6 +82,9 @@ impl DeclarativeConfig {
             acyclics: Vec::new(),
             independents: Vec::new(),
             allow_deps: Vec::new(),
+            deny_returns: Vec::new(),
+            deny_types: Vec::new(),
+            deny_calls: Vec::new(),
         }
     }
 
@@ -95,6 +102,9 @@ impl DeclarativeConfig {
             && self.acyclics.is_empty()
             && self.independents.is_empty()
             && self.allow_deps.is_empty()
+            && self.deny_returns.is_empty()
+            && self.deny_types.is_empty()
+            && self.deny_calls.is_empty()
     }
 
     /// Returns all `[[layering]]` rules.
@@ -125,6 +135,24 @@ impl DeclarativeConfig {
     #[must_use]
     pub fn require_returns(&self) -> &[RequireReturn] {
         &self.require_returns
+    }
+
+    /// Returns all `[[deny-return]]` rules.
+    #[must_use]
+    pub fn deny_returns(&self) -> &[DenyReturn] {
+        &self.deny_returns
+    }
+
+    /// Returns all `[[deny-type]]` rules.
+    #[must_use]
+    pub fn deny_types(&self) -> &[DenyType] {
+        &self.deny_types
+    }
+
+    /// Returns all `[[deny-call]]` rules.
+    #[must_use]
+    pub fn deny_calls(&self) -> &[DenyCall] {
+        &self.deny_calls
     }
 
     /// Returns all `[[acyclic]]` rules.
@@ -403,6 +431,131 @@ mod tests {
             .unwrap();
         assert!(!config.is_empty());
         assert_eq!(config.require_returns().len(), 1);
+    }
+
+    #[test]
+    fn config_is_empty_covers_deny_return() {
+        let rule = |scope: &str| {
+            DenyReturn::new(
+                "r".to_string(),
+                ScopeRef::Named(ScopeName::new(scope).unwrap()),
+                RegexPattern::new("^Result<.*, String>$").unwrap(),
+                "msg".to_string(),
+                None,
+                Severity::Error,
+            )
+        };
+        let scopes = || {
+            vec![Scope::new(
+                ScopeName::new("handler").unwrap(),
+                vec![GlobPattern::new("src/handler/**").unwrap()],
+            )]
+        };
+
+        let config = DeclarativeConfig::builder()
+            .scopes(scopes())
+            .deny_returns(vec![rule("handler")])
+            .build()
+            .unwrap();
+        assert!(!config.is_empty());
+        assert_eq!(config.deny_returns().len(), 1);
+
+        // The scope a rule names is checked like every other rule's.
+        let errors = DeclarativeConfig::builder()
+            .scopes(scopes())
+            .deny_returns(vec![rule("nope")])
+            .build()
+            .unwrap_err();
+        assert_eq!(errors.len(), 1);
+        let message = errors[0].to_string();
+        assert!(message.contains("deny-return 'r'"), "{message}");
+    }
+
+    #[test]
+    fn config_is_empty_covers_deny_type() {
+        use crate::declarative::model::{TypePosition, TypedNameMatcher};
+
+        let rule = |scope: &str| {
+            DenyType::new(
+                "t".to_string(),
+                ScopeRef::Named(ScopeName::new(scope).unwrap()),
+                TypedNameMatcher::new(
+                    TypePosition::ALL.to_vec(),
+                    RegexPattern::new("^id$").unwrap(),
+                    RegexPattern::new("^String$").unwrap(),
+                )
+                .unwrap(),
+                "msg".to_string(),
+                None,
+                Severity::Error,
+            )
+        };
+        let scopes = || {
+            vec![Scope::new(
+                ScopeName::new("domain").unwrap(),
+                vec![GlobPattern::new("src/domain/**").unwrap()],
+            )]
+        };
+
+        let config = DeclarativeConfig::builder()
+            .scopes(scopes())
+            .deny_types(vec![rule("domain")])
+            .build()
+            .unwrap();
+        assert!(!config.is_empty());
+        assert_eq!(config.deny_types().len(), 1);
+
+        // The scope a rule names is checked like every other rule's.
+        let errors = DeclarativeConfig::builder()
+            .scopes(scopes())
+            .deny_types(vec![rule("nope")])
+            .build()
+            .unwrap_err();
+        assert_eq!(errors.len(), 1);
+        let message = errors[0].to_string();
+        assert!(message.contains("deny-type 't'"), "{message}");
+    }
+
+    #[test]
+    fn config_is_empty_covers_deny_call() {
+        use crate::declarative::model::CallName;
+
+        let rule = |scope: &str| {
+            DenyCall::new(
+                "c".to_string(),
+                ScopeRef::Named(ScopeName::new(scope).unwrap()),
+                vec![CallName::new("println").unwrap()],
+                vec![],
+                "msg".to_string(),
+                None,
+                Severity::Error,
+            )
+            .unwrap()
+        };
+        let scopes = || {
+            vec![Scope::new(
+                ScopeName::new("domain").unwrap(),
+                vec![GlobPattern::new("src/domain/**").unwrap()],
+            )]
+        };
+
+        let config = DeclarativeConfig::builder()
+            .scopes(scopes())
+            .deny_calls(vec![rule("domain")])
+            .build()
+            .unwrap();
+        assert!(!config.is_empty());
+        assert_eq!(config.deny_calls().len(), 1);
+
+        // The scope a rule names is checked like every other rule's.
+        let errors = DeclarativeConfig::builder()
+            .scopes(scopes())
+            .deny_calls(vec![rule("nope")])
+            .build()
+            .unwrap_err();
+        assert_eq!(errors.len(), 1);
+        let message = errors[0].to_string();
+        assert!(message.contains("deny-call 'c'"), "{message}");
     }
 
     #[test]

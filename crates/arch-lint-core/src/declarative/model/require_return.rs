@@ -1,6 +1,6 @@
 //! The `[[require-return]]` rule entity (ALD008).
 
-use super::{RegexPattern, ScopeRef, VisibilityFilter};
+use super::{FnSelector, RegexPattern, ScopeRef, VisibilityFilter};
 use crate::types::Severity;
 
 /// A return-type rule: functions in a scope must return a matching type.
@@ -8,8 +8,7 @@ use crate::types::Severity;
 pub struct RequireReturn {
     name: String,
     scope: ScopeRef,
-    visibility: VisibilityFilter,
-    asyncness: Option<bool>,
+    selector: FnSelector,
     pattern: RegexPattern,
     message: String,
     doc_ref: Option<String>,
@@ -32,8 +31,7 @@ impl RequireReturn {
         Self {
             name,
             scope,
-            visibility: VisibilityFilter::Pub,
-            asyncness: None,
+            selector: FnSelector::new(VisibilityFilter::Pub, None),
             pattern,
             message,
             doc_ref,
@@ -44,7 +42,7 @@ impl RequireReturn {
     /// Sets which functions are checked by visibility.
     #[must_use]
     pub fn with_visibility(mut self, visibility: VisibilityFilter) -> Self {
-        self.visibility = visibility;
+        self.selector = FnSelector::new(visibility, self.selector.asyncness());
         self
     }
 
@@ -52,7 +50,7 @@ impl RequireReturn {
     /// (`Some(false)`) functions; `None` checks every function.
     #[must_use]
     pub fn with_asyncness(mut self, asyncness: Option<bool>) -> Self {
-        self.asyncness = asyncness;
+        self.selector = FnSelector::new(self.selector.visibility(), asyncness);
         self
     }
 
@@ -68,16 +66,22 @@ impl RequireReturn {
         &self.scope
     }
 
+    /// Returns which functions are checked.
+    #[must_use]
+    pub fn selector(&self) -> FnSelector {
+        self.selector
+    }
+
     /// Returns the visibility filter.
     #[must_use]
     pub fn visibility(&self) -> VisibilityFilter {
-        self.visibility
+        self.selector.visibility()
     }
 
     /// Returns the asyncness filter.
     #[must_use]
     pub fn asyncness(&self) -> Option<bool> {
-        self.asyncness
+        self.selector.asyncness()
     }
 
     /// Returns the return-type pattern.
@@ -89,7 +93,7 @@ impl RequireReturn {
     /// Returns whether a function with the given asyncness is checked.
     #[must_use]
     pub fn matches_asyncness(&self, is_async: bool) -> bool {
-        self.asyncness.is_none_or(|want| want == is_async)
+        self.selector.matches_asyncness(is_async)
     }
 
     /// Returns the violation message.
@@ -133,5 +137,31 @@ mod tests {
         assert!(rule(None).matches_asyncness(false));
         assert!(rule(Some(true)).matches_asyncness(true));
         assert!(!rule(Some(true)).matches_asyncness(false));
+    }
+
+    #[test]
+    fn require_return_selector_follows_the_builders() {
+        let rule = RequireReturn::new(
+            "r".to_string(),
+            ScopeRef::Inline(vec![GlobPattern::new("src/**").unwrap()]),
+            RegexPattern::new("^Result<").unwrap(),
+            "msg".to_string(),
+            None,
+            Severity::Error,
+        );
+        assert_eq!(
+            rule.selector(),
+            FnSelector::new(VisibilityFilter::Pub, None)
+        );
+
+        let rule = rule
+            .with_visibility(VisibilityFilter::Any)
+            .with_asyncness(Some(false));
+        assert_eq!(
+            rule.selector(),
+            FnSelector::new(VisibilityFilter::Any, Some(false))
+        );
+        assert_eq!(rule.visibility(), VisibilityFilter::Any);
+        assert_eq!(rule.asyncness(), Some(false));
     }
 }

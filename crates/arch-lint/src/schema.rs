@@ -306,6 +306,9 @@ mod tests {
             "require-attr",
             "naming",
             "require-return",
+            "deny-return",
+            "deny-type",
+            "deny-call",
         ] {
             assert!(properties.contains_key(key), "missing root key `{key}`");
         }
