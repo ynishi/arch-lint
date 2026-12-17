@@ -1,6 +1,6 @@
 # Rule Reference
 
-Built-in rules (AL001-AL015), declarative rules (ALD001-ALD011), and presets. [Back to README](../README.md).
+Built-in rules (AL001-AL015), declarative rules (ALD001-ALD014), and presets. [Back to README](../README.md).
 
 ## Available Rules
 
@@ -36,6 +36,9 @@ Declarative rules defined in `arch-lint.toml` (see [Declarative Rules](declarati
 | ALD009 | `[[acyclic]]` | Project-wide: forbids a cycle between scopes in the dependency graph |
 | ALD010 | `[[independent]]` | Project-wide: forbids any dependency between a set of scopes, in either direction |
 | ALD011 | `[[allow-dep]]` | Project-wide: forbids a scope from depending on anything outside an explicit allow-list |
+| ALD012 | `[[deny-return]]` | Forbids functions to return a type matching a regex |
+| ALD013 | `[[deny-type]]` | Forbids fields and parameters whose name and type both match a regex |
+| ALD014 | `[[deny-call]]` | Forbids calls of listed macros and methods, matched by name |
 
 ### Rule Details
 

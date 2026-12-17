@@ -7,7 +7,8 @@
 //! (ALD002), `[[deny-scope-dep]]` (ALD003), `[[layering]]` (ALD004),
 //! `[[deny-attr]]` (ALD005), `[[require-attr]]` (ALD006), `[[naming]]`
 //! (ALD007), `[[require-return]]` (ALD008), `[[acyclic]]` (ALD009),
-//! `[[independent]]` (ALD010) and `[[allow-dep]]` (ALD011).
+//! `[[independent]]` (ALD010), `[[allow-dep]]` (ALD011), `[[deny-return]]`
+//! (ALD012), `[[deny-type]]` (ALD013) and `[[deny-call]]` (ALD014).
 //!
 //! # Architecture
 //!
@@ -129,7 +130,16 @@ pub fn create_rules_shared(config: &Arc<model::DeclarativeConfig>) -> Vec<crate:
         result.push(Box::new(rules::NamingRule::new(Arc::clone(&config))));
     }
     if !config.require_returns().is_empty() {
-        result.push(Box::new(rules::RequireReturnRule::new(config)));
+        result.push(Box::new(rules::RequireReturnRule::new(Arc::clone(&config))));
+    }
+    if !config.deny_returns().is_empty() {
+        result.push(Box::new(rules::DenyReturnRule::new(Arc::clone(&config))));
+    }
+    if !config.deny_types().is_empty() {
+        result.push(Box::new(rules::DenyTypeRule::new(Arc::clone(&config))));
+    }
+    if !config.deny_calls().is_empty() {
+        result.push(Box::new(rules::DenyCallRule::new(config)));
     }
 
     result
@@ -184,6 +194,95 @@ mod tests {
     use super::*;
     use crate::declarative::model::{Acyclic, GlobPattern, Scope, ScopeName};
     use crate::types::Severity;
+
+    #[test]
+    fn create_rules_shared_builds_the_return_type_rules() {
+        use crate::declarative::model::{DenyReturn, RegexPattern, RequireReturn, ScopeRef};
+
+        let scope = || ScopeRef::Inline(vec![GlobPattern::new("src/**").unwrap()]);
+        let pattern = || RegexPattern::new("^Result<").unwrap();
+        let config = Arc::new(
+            model::DeclarativeConfig::builder()
+                .require_returns(vec![RequireReturn::new(
+                    "r".to_string(),
+                    scope(),
+                    pattern(),
+                    "m".to_string(),
+                    None,
+                    Severity::Error,
+                )])
+                .deny_returns(vec![DenyReturn::new(
+                    "d".to_string(),
+                    scope(),
+                    pattern(),
+                    "m".to_string(),
+                    None,
+                    Severity::Error,
+                )])
+                .build()
+                .unwrap(),
+        );
+        let rules = create_rules_shared(&config);
+        let built: Vec<(&str, &str)> = rules.iter().map(|r| (r.code(), r.name())).collect();
+        assert_eq!(
+            built,
+            [("ALD008", "require-return"), ("ALD012", "deny-return")]
+        );
+    }
+
+    #[test]
+    fn create_rules_shared_builds_the_deny_type_rule() {
+        use crate::declarative::model::{
+            DenyType, RegexPattern, ScopeRef, TypePosition, TypedNameMatcher,
+        };
+
+        let config = Arc::new(
+            model::DeclarativeConfig::builder()
+                .deny_types(vec![DenyType::new(
+                    "t".to_string(),
+                    ScopeRef::Inline(vec![GlobPattern::new("src/**").unwrap()]),
+                    TypedNameMatcher::new(
+                        TypePosition::ALL.to_vec(),
+                        RegexPattern::new("^id$").unwrap(),
+                        RegexPattern::new("^String$").unwrap(),
+                    )
+                    .unwrap(),
+                    "m".to_string(),
+                    None,
+                    Severity::Error,
+                )])
+                .build()
+                .unwrap(),
+        );
+        let rules = create_rules_shared(&config);
+        let built: Vec<(&str, &str)> = rules.iter().map(|r| (r.code(), r.name())).collect();
+        assert_eq!(built, [("ALD013", "deny-type")]);
+    }
+
+    #[test]
+    fn create_rules_shared_builds_the_deny_call_rule() {
+        use crate::declarative::model::{CallName, DenyCall, ScopeRef};
+
+        let deny_call = DenyCall::new(
+            "c".to_string(),
+            ScopeRef::Inline(vec![GlobPattern::new("src/**").unwrap()]),
+            vec![CallName::new("println").unwrap()],
+            vec![],
+            "m".to_string(),
+            None,
+            Severity::Error,
+        )
+        .unwrap();
+        let config = Arc::new(
+            model::DeclarativeConfig::builder()
+                .deny_calls(vec![deny_call])
+                .build()
+                .unwrap(),
+        );
+        let rules = create_rules_shared(&config);
+        let built: Vec<(&str, &str)> = rules.iter().map(|r| (r.code(), r.name())).collect();
+        assert_eq!(built, [("ALD014", "deny-call")]);
+    }
 
     #[test]
     fn create_project_rules_is_empty_without_acyclic() {

@@ -258,6 +258,46 @@ fn last_path_segment(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
 
+/// A macro or method name as it is written in a call: one Rust identifier.
+///
+/// The name carries no `!`, no path and no raw-identifier prefix: `println`
+/// for `println!`, `try` for `r#try`. Keywords are not told apart, so `try` is
+/// accepted and matches a call written `r#try(..)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CallName(String);
+
+impl CallName {
+    /// Creates a new call name.
+    ///
+    /// # Errors
+    ///
+    /// Returns error if the name is not one identifier: it is empty, starts
+    /// with anything but a letter or `_`, holds anything but letters, digits
+    /// and `_`, or is `_` alone.
+    pub fn new(name: &str) -> Result<Self, ModelError> {
+        let mut chars = name.chars();
+        let starts_well = matches!(chars.next(), Some(c) if c == '_' || c.is_alphabetic());
+        if !starts_well || name == "_" || !chars.all(|c| c == '_' || c.is_alphanumeric()) {
+            return Err(ModelError::InvalidCallName {
+                value: name.to_string(),
+            });
+        }
+        Ok(Self(name.to_string()))
+    }
+
+    /// Returns the name as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CallName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +451,42 @@ mod tests {
             AttrPattern::new("derive()"),
             Err(ModelError::InvalidAttrPattern { .. })
         ));
+    }
+
+    // -- CallName --
+
+    #[test]
+    fn call_name_accepts_an_identifier() {
+        for name in ["println", "block_on", "_private", "_1", "x2", "Ünïcode"] {
+            let parsed = CallName::new(name).unwrap();
+            assert_eq!(parsed.as_str(), name);
+            assert_eq!(parsed.to_string(), name);
+        }
+    }
+
+    #[test]
+    fn call_name_rejects_what_is_not_one_identifier() {
+        for name in [
+            "",
+            "_",
+            "println!",
+            "std::println",
+            "r#try",
+            "a b",
+            " a",
+            "a ",
+            "1a",
+            "a-b",
+            ".block_on",
+            "block_on()",
+        ] {
+            assert!(
+                matches!(
+                    CallName::new(name),
+                    Err(ModelError::InvalidCallName { ref value }) if value == name
+                ),
+                "`{name}` should be rejected"
+            );
+        }
     }
 }

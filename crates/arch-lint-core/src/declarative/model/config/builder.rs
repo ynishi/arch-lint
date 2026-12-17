@@ -6,8 +6,9 @@
 
 use super::DeclarativeConfig;
 use crate::declarative::model::{
-    Acyclic, AllowDep, DenyAttr, Independent, Layering, ModelError, Naming, RequireAttr,
-    RequireReturn, RequireUse, RestrictUse, Scope, ScopeDep, ScopeName, ScopeRef,
+    Acyclic, AllowDep, DenyAttr, DenyCall, DenyReturn, DenyType, Independent, Layering, ModelError,
+    Naming, RequireAttr, RequireReturn, RequireUse, RestrictUse, Scope, ScopeDep, ScopeName,
+    ScopeRef,
 };
 use std::collections::HashMap;
 
@@ -28,6 +29,9 @@ pub struct DeclarativeConfigBuilder {
     acyclics: Vec<Acyclic>,
     independents: Vec<Independent>,
     allow_deps: Vec<AllowDep>,
+    deny_returns: Vec<DenyReturn>,
+    deny_types: Vec<DenyType>,
+    deny_calls: Vec<DenyCall>,
 }
 
 impl DeclarativeConfigBuilder {
@@ -91,6 +95,27 @@ impl DeclarativeConfigBuilder {
     #[must_use]
     pub fn require_returns(mut self, rules: Vec<RequireReturn>) -> Self {
         self.require_returns = rules;
+        self
+    }
+
+    /// Sets the `[[deny-return]]` rules.
+    #[must_use]
+    pub fn deny_returns(mut self, rules: Vec<DenyReturn>) -> Self {
+        self.deny_returns = rules;
+        self
+    }
+
+    /// Sets the `[[deny-type]]` rules.
+    #[must_use]
+    pub fn deny_types(mut self, rules: Vec<DenyType>) -> Self {
+        self.deny_types = rules;
+        self
+    }
+
+    /// Sets the `[[deny-call]]` rules.
+    #[must_use]
+    pub fn deny_calls(mut self, rules: Vec<DenyCall>) -> Self {
+        self.deny_calls = rules;
         self
     }
 
@@ -158,6 +183,15 @@ impl DeclarativeConfigBuilder {
         for rule in &self.require_returns {
             check_ref(rule.scope(), format!("require-return '{}'", rule.name()));
         }
+        for rule in &self.deny_returns {
+            check_ref(rule.scope(), format!("deny-return '{}'", rule.name()));
+        }
+        for rule in &self.deny_types {
+            check_ref(rule.scope(), format!("deny-type '{}'", rule.name()));
+        }
+        for rule in &self.deny_calls {
+            check_ref(rule.scope(), format!("deny-call '{}'", rule.name()));
+        }
 
         validate_scope_dep_refs(&self.scope_deps, &scope_map, &mut errors);
         validate_layering_refs(&self.layerings, &scope_map, &mut errors);
@@ -179,6 +213,9 @@ impl DeclarativeConfigBuilder {
                 acyclics: self.acyclics,
                 independents: self.independents,
                 allow_deps: self.allow_deps,
+                deny_returns: self.deny_returns,
+                deny_types: self.deny_types,
+                deny_calls: self.deny_calls,
             })
         } else {
             Err(errors)

@@ -122,7 +122,7 @@ Found 2 error(s), 0 warning(s), 0 info(s) in 6 file(s)
 
 See [Declarative Rules](docs/declarative-rules.md) for the rest: naming,
 attributes, cycles, allow-lists, and
-[how to suppress any of it](docs/suppression.md#declarative-rules-ald001-ald011).
+[how to suppress any of it](docs/suppression.md#declarative-rules).
 
 ## AI Coding Integration
 

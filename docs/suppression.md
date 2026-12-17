@@ -12,8 +12,8 @@ arch-lint provides multiple ways to suppress violations at different scopes: lin
 | Global | Configuration (`enabled = false`) | Project-wide exclusion |
 
 Both directives apply to the built-in rules (AL001-AL015) **and** to the
-declarative rules from `arch-lint.toml` (ALD001-ALD011); see
-[Declarative rules](#declarative-rules-ald001-ald011) below for the names a
+declarative rules from `arch-lint.toml` (ALD001-ALD014); see
+[Declarative rules](#declarative-rules) below for the names a
 declarative rule answers to.
 
 ## Line-level (Comment)
@@ -93,7 +93,7 @@ fn parse_validated_config(input: &str) -> Config {
 }
 ```
 
-## Declarative rules (ALD001-ALD011)
+## Declarative rules
 
 The declarative rules honor the same two directives, with the same semantics.
 A declarative rule answers to three names, each in kebab-case or `snake_case`:
@@ -141,9 +141,9 @@ everything else inside it. A `mod foo;` declaration covers only its own
 attributes, since the file it names is checked on its own: suppress inside that
 file with an attribute on the items there. Here `fn` means a free function: an
 attribute on a method inside an `impl` or a `trait` does not open a scope for
-`[[restrict-use]]`, `[[require-use]]` and the scope rules (ALD001-ALD004) or
-the scope graph (ALD009-ALD011), so put it on the `impl` or `trait`, or use a
-comment on the line.
+`[[restrict-use]]`, `[[require-use]]` and the scope rules (ALD001-ALD004),
+`[[deny-call]]` (ALD014) or the scope graph (ALD009-ALD011), so put it on the
+`impl` or `trait`, or use a comment on the line.
 
 This is wider than the built-in rules, which open a scope for a module, a
 function and an `impl` only: the same attribute on a `trait` suppresses a

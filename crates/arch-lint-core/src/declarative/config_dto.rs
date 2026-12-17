@@ -10,7 +10,8 @@ use serde::Deserialize;
 /// Extends the base `Config` with `[[scopes]]`, `[[restrict-use]]`,
 /// `[[require-use]]`, `[[deny-scope-dep]]`, `[[layering]]`, `[[deny-attr]]`,
 /// `[[require-attr]]`, `[[naming]]`, `[[require-return]]`, `[[acyclic]]`,
-/// `[[independent]]` and `[[allow-dep]]` sections.
+/// `[[independent]]`, `[[allow-dep]]`, `[[deny-return]]`, `[[deny-type]]` and
+/// `[[deny-call]]` sections.
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct DeclarativeConfigDto {
     /// Named scope definitions.
@@ -60,6 +61,18 @@ pub struct DeclarativeConfigDto {
     /// Project-wide allow-list checks over the scope graph.
     #[serde(rename = "allow-dep", default)]
     pub allow_dep: Vec<AllowDepDto>,
+
+    /// Denied return-type rules.
+    #[serde(rename = "deny-return", default)]
+    pub deny_return: Vec<DenyReturnDto>,
+
+    /// Denied field and parameter type rules.
+    #[serde(rename = "deny-type", default)]
+    pub deny_type: Vec<DenyTypeDto>,
+
+    /// Denied macro and method call rules.
+    #[serde(rename = "deny-call", default)]
+    pub deny_call: Vec<DenyCallDto>,
 }
 
 /// TOML representation of a named scope.
@@ -296,6 +309,95 @@ pub struct RequireReturnDto {
     pub severity: String,
 }
 
+/// TOML representation of a denied-return-type rule (`ALD012`).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DenyReturnDto {
+    /// Rule name (e.g., "no-string-errors").
+    pub name: String,
+    /// Named scope reference (mutually exclusive with `files`).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Inline file patterns (mutually exclusive with `scope`).
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+    /// Visibility filter: "pub" (default) or "any".
+    #[serde(default = "default_visibility_str")]
+    pub visibility: String,
+    /// When set, only functions with this asyncness are checked.
+    #[serde(rename = "async", default)]
+    pub is_async: Option<bool>,
+    /// Regex the normalized return type must not match.
+    pub pattern: String,
+    /// Violation message.
+    pub message: String,
+    /// Document reference.
+    #[serde(default)]
+    pub doc: Option<String>,
+    /// Severity (default: "error").
+    #[serde(default = "default_severity_str")]
+    pub severity: String,
+}
+
+/// TOML representation of a denied-type rule (`ALD013`).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DenyTypeDto {
+    /// Rule name (e.g., "typed-domain-values").
+    pub name: String,
+    /// Named scope reference (mutually exclusive with `files`).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Inline file patterns (mutually exclusive with `scope`).
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+    /// Where to look: "field", "param" (default: both).
+    #[serde(default)]
+    pub on: Option<Vec<String>>,
+    /// Regex a field or parameter name must match to be denied.
+    pub names: String,
+    /// Regex the type, as written, must match to be denied.
+    pub types: String,
+    /// Violation message.
+    pub message: String,
+    /// Document reference.
+    #[serde(default)]
+    pub doc: Option<String>,
+    /// Severity (default: "error").
+    #[serde(default = "default_severity_str")]
+    pub severity: String,
+}
+
+/// TOML representation of a denied-call rule (`ALD014`).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DenyCallDto {
+    /// Rule name (e.g., "domain-is-silent").
+    pub name: String,
+    /// Named scope reference (mutually exclusive with `files`).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Inline file patterns (mutually exclusive with `scope`).
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+    /// Macro names to deny, matched against the last segment of the macro's
+    /// path and written without the `!` (e.g., `"println"`).
+    #[serde(default)]
+    pub macros: Vec<String>,
+    /// Method names to deny, matched against the method name alone, whatever
+    /// the receiver's type (e.g., `"block_on"`).
+    #[serde(default)]
+    pub methods: Vec<String>,
+    /// Violation message.
+    pub message: String,
+    /// Document reference.
+    #[serde(default)]
+    pub doc: Option<String>,
+    /// Severity (default: "error").
+    #[serde(default = "default_severity_str")]
+    pub severity: String,
+}
+
 /// TOML representation of a project-wide cycle check (`ALD009`).
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -468,6 +570,184 @@ to = []
     #[test]
     fn allow_dep_requires_to_field() {
         let doc = "[[allow-dep]]\nfrom = \"domain\"\n";
+        assert!(toml::from_str::<DeclarativeConfigDto>(doc).is_err());
+    }
+
+    #[test]
+    fn deserialize_deny_return_config() {
+        let toml_str = r#"
+[[deny-return]]
+name = "no-string-errors"
+scope = "handler"
+visibility = "any"
+async = true
+pattern = "^Result<.*, String>$"
+message = "Return AppError, not String."
+doc = "docs/errors.md"
+severity = "warning"
+
+[[deny-return]]
+name = "defaults"
+files = ["src/**"]
+pattern = "^String$"
+message = "msg"
+"#;
+        let dto: DeclarativeConfigDto = toml::from_str(toml_str).unwrap();
+        assert_eq!(dto.deny_return.len(), 2);
+        assert_eq!(dto.deny_return[0].scope, Some("handler".to_string()));
+        assert_eq!(dto.deny_return[0].visibility, "any");
+        assert_eq!(dto.deny_return[0].is_async, Some(true));
+        assert_eq!(dto.deny_return[0].doc, Some("docs/errors.md".to_string()));
+        assert_eq!(dto.deny_return[0].severity, "warning");
+        assert_eq!(dto.deny_return[1].visibility, "pub", "default visibility");
+        assert_eq!(dto.deny_return[1].is_async, None);
+        assert_eq!(dto.deny_return[1].severity, "error", "default severity");
+    }
+
+    #[test]
+    fn deny_return_rejects_unknown_key() {
+        let doc = r#"
+[[deny-return]]
+name = "n"
+scope = "d"
+pattern = "^A$"
+message = "m"
+asnyc = true
+"#;
+        assert!(toml::from_str::<DeclarativeConfigDto>(doc).is_err());
+    }
+
+    #[test]
+    fn deny_return_requires_pattern_field() {
+        let doc = r#"
+[[deny-return]]
+name = "n"
+scope = "d"
+message = "m"
+"#;
+        assert!(toml::from_str::<DeclarativeConfigDto>(doc).is_err());
+    }
+
+    #[test]
+    fn deserialize_deny_type_config() {
+        let toml_str = r#"
+[[deny-type]]
+name = "typed-domain-values"
+scope = "domain"
+on = ["field", "param"]
+names = "^(id|kind|mode|status|state)$|_(id|kind|mode|status|state)$"
+types = "^(Option<)?&?(String|str)>?$"
+message = "parse it once at the boundary: an enum for a closed set, a newtype for an id."
+doc = "docs/domain.md"
+severity = "warning"
+
+[[deny-type]]
+name = "defaults"
+files = ["src/**"]
+names = "^id$"
+types = "^String$"
+message = "msg"
+"#;
+        let dto: DeclarativeConfigDto = toml::from_str(toml_str).unwrap();
+        assert_eq!(dto.deny_type.len(), 2);
+        assert_eq!(dto.deny_type[0].scope, Some("domain".to_string()));
+        assert_eq!(
+            dto.deny_type[0].on,
+            Some(vec!["field".to_string(), "param".to_string()])
+        );
+        assert_eq!(dto.deny_type[0].types, "^(Option<)?&?(String|str)>?$");
+        assert_eq!(dto.deny_type[0].doc, Some("docs/domain.md".to_string()));
+        assert_eq!(dto.deny_type[0].severity, "warning");
+        assert_eq!(dto.deny_type[1].on, None, "default positions");
+        assert_eq!(dto.deny_type[1].severity, "error", "default severity");
+    }
+
+    #[test]
+    fn deny_type_rejects_unknown_key() {
+        let doc = r#"
+[[deny-type]]
+name = "n"
+scope = "d"
+names = "^id$"
+types = "^String$"
+message = "m"
+position = ["field"]
+"#;
+        assert!(toml::from_str::<DeclarativeConfigDto>(doc).is_err());
+    }
+
+    #[test]
+    fn deny_type_requires_names_and_types() {
+        let without_names = r#"
+[[deny-type]]
+name = "n"
+scope = "d"
+types = "^String$"
+message = "m"
+"#;
+        assert!(toml::from_str::<DeclarativeConfigDto>(without_names).is_err());
+
+        let without_types = r#"
+[[deny-type]]
+name = "n"
+scope = "d"
+names = "^id$"
+message = "m"
+"#;
+        assert!(toml::from_str::<DeclarativeConfigDto>(without_types).is_err());
+    }
+
+    #[test]
+    fn deserialize_deny_call_config() {
+        let toml_str = r#"
+[[deny-call]]
+name = "domain-is-silent"
+scope = "domain"
+macros = ["println", "eprintln", "dbg"]
+methods = ["block_on"]
+message = "The domain does not print or block."
+doc = "docs/domain.md"
+severity = "warning"
+
+[[deny-call]]
+name = "defaults"
+files = ["src/**"]
+methods = ["unwrap"]
+message = "msg"
+"#;
+        let dto: DeclarativeConfigDto = toml::from_str(toml_str).unwrap();
+        assert_eq!(dto.deny_call.len(), 2);
+        assert_eq!(dto.deny_call[0].scope, Some("domain".to_string()));
+        assert_eq!(dto.deny_call[0].macros, ["println", "eprintln", "dbg"]);
+        assert_eq!(dto.deny_call[0].methods, ["block_on"]);
+        assert_eq!(dto.deny_call[0].doc, Some("docs/domain.md".to_string()));
+        assert_eq!(dto.deny_call[0].severity, "warning");
+        assert!(dto.deny_call[1].macros.is_empty(), "default macros");
+        assert_eq!(dto.deny_call[1].methods, ["unwrap"]);
+        assert_eq!(dto.deny_call[1].severity, "error", "default severity");
+    }
+
+    #[test]
+    fn deny_call_rejects_unknown_key() {
+        let doc = r#"
+[[deny-call]]
+name = "n"
+scope = "d"
+macros = ["println"]
+message = "m"
+method = ["block_on"]
+"#;
+        assert!(toml::from_str::<DeclarativeConfigDto>(doc).is_err());
+    }
+
+    #[test]
+    fn deny_call_requires_message_field() {
+        let doc = r#"
+[[deny-call]]
+name = "n"
+scope = "d"
+macros = ["println"]
+"#;
         assert!(toml::from_str::<DeclarativeConfigDto>(doc).is_err());
     }
 

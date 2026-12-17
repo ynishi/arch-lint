@@ -195,6 +195,214 @@
       ],
       "type": "object"
     },
+    "DenyCallDto": {
+      "additionalProperties": false,
+      "description": "TOML representation of a denied-call rule (`ALD014`).",
+      "properties": {
+        "doc": {
+          "default": null,
+          "description": "Document reference.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files": {
+          "default": null,
+          "description": "Inline file patterns (mutually exclusive with `scope`).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "macros": {
+          "default": [],
+          "description": "Macro names to deny, matched against the last segment of the macro's\npath and written without the `!` (e.g., `\"println\"`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "message": {
+          "description": "Violation message.",
+          "type": "string"
+        },
+        "methods": {
+          "default": [],
+          "description": "Method names to deny, matched against the method name alone, whatever\nthe receiver's type (e.g., `\"block_on\"`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "Rule name (e.g., \"domain-is-silent\").",
+          "type": "string"
+        },
+        "scope": {
+          "default": null,
+          "description": "Named scope reference (mutually exclusive with `files`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "default": "error",
+          "description": "Severity (default: \"error\").",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "message"
+      ],
+      "type": "object"
+    },
+    "DenyReturnDto": {
+      "additionalProperties": false,
+      "description": "TOML representation of a denied-return-type rule (`ALD012`).",
+      "properties": {
+        "async": {
+          "default": null,
+          "description": "When set, only functions with this asyncness are checked.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "doc": {
+          "default": null,
+          "description": "Document reference.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files": {
+          "default": null,
+          "description": "Inline file patterns (mutually exclusive with `scope`).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "message": {
+          "description": "Violation message.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Rule name (e.g., \"no-string-errors\").",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "Regex the normalized return type must not match.",
+          "type": "string"
+        },
+        "scope": {
+          "default": null,
+          "description": "Named scope reference (mutually exclusive with `files`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "default": "error",
+          "description": "Severity (default: \"error\").",
+          "type": "string"
+        },
+        "visibility": {
+          "default": "pub",
+          "description": "Visibility filter: \"pub\" (default) or \"any\".",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "pattern",
+        "message"
+      ],
+      "type": "object"
+    },
+    "DenyTypeDto": {
+      "additionalProperties": false,
+      "description": "TOML representation of a denied-type rule (`ALD013`).",
+      "properties": {
+        "doc": {
+          "default": null,
+          "description": "Document reference.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files": {
+          "default": null,
+          "description": "Inline file patterns (mutually exclusive with `scope`).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "message": {
+          "description": "Violation message.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Rule name (e.g., \"typed-domain-values\").",
+          "type": "string"
+        },
+        "names": {
+          "description": "Regex a field or parameter name must match to be denied.",
+          "type": "string"
+        },
+        "on": {
+          "default": null,
+          "description": "Where to look: \"field\", \"param\" (default: both).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "scope": {
+          "default": null,
+          "description": "Named scope reference (mutually exclusive with `files`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "default": "error",
+          "description": "Severity (default: \"error\").",
+          "type": "string"
+        },
+        "types": {
+          "description": "Regex the type, as written, must match to be denied.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "names",
+        "types",
+        "message"
+      ],
+      "type": "object"
+    },
     "IndependentDto": {
       "additionalProperties": false,
       "description": "TOML representation of a project-wide independence check (`ALD010`).",
@@ -825,10 +1033,31 @@
       },
       "type": "array"
     },
+    "deny-call": {
+      "description": "Denied macro and method call rules.",
+      "items": {
+        "$ref": "#/$defs/DenyCallDto"
+      },
+      "type": "array"
+    },
+    "deny-return": {
+      "description": "Denied return-type rules.",
+      "items": {
+        "$ref": "#/$defs/DenyReturnDto"
+      },
+      "type": "array"
+    },
     "deny-scope-dep": {
       "description": "Scope dependency constraints.",
       "items": {
         "$ref": "#/$defs/ScopeDepDto"
+      },
+      "type": "array"
+    },
+    "deny-type": {
+      "description": "Denied field and parameter type rules.",
+      "items": {
+        "$ref": "#/$defs/DenyTypeDto"
       },
       "type": "array"
     },

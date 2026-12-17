@@ -115,6 +115,7 @@ fn list_rules_json_contains_every_declarative_rule() {
 
     for ald_code in [
         "ALD001", "ALD002", "ALD003", "ALD004", "ALD005", "ALD006", "ALD007", "ALD008", "ALD009",
+        "ALD010", "ALD011", "ALD012", "ALD013", "ALD014",
     ] {
         let entry = entries
             .iter()

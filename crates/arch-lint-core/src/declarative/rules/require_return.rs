@@ -66,13 +66,13 @@ impl Rule for RequireReturnRule {
 
         let mut violations = Vec::new();
         walk_items(&ast.items, &mut scopes, &mut |view, scopes| {
-            let Some(sig) = view.sig else {
+            let Some(sig) = view.sig() else {
                 return;
             };
             let rendered = render_return_type(sig);
             let is_async = sig.asyncness.is_some();
             for (index, rule) in applicable.iter().enumerate() {
-                if !rule.visibility().matches(view.is_pub) || !rule.matches_asyncness(is_async) {
+                if !rule.selector().selects(view.is_pub, is_async) {
                     continue;
                 }
                 if rule.pattern().is_match(&rendered) {

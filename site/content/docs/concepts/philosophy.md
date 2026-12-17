@@ -50,6 +50,8 @@ A linter that flags correct code gets turned off. When arch-lint cannot be sure 
 - Glob imports such as `use foo::*` are not followed, except `use super::*;` at the top of a module.
 - Re-exports, type aliases and method call syntax are not resolved.
 
+The `methods` list of the `[[deny-call]]` rule is an exception: it matches a method by name alone, on any type, and only the names you chose.
+
 The design notes state the trade-off plainly. A rule that makes no false reports misses some violations. The work is to narrow those misses without adding false reports, and to say how often the rule holds in common code.
 
 One more choice follows from this. When an import line has already matched a rule, arch-lint does not check each later use of that name again. That keeps existing violation counts and suppressions stable when a project upgrades.

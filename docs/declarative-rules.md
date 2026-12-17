@@ -193,13 +193,174 @@ async = true                            # optional: only async (or only sync) fn
 pattern = "^Result<.*,\\s*AppError>$"
 message = "Handlers must return Result<_, AppError>."
 severity = "error"
+
+[[deny-return]]
+name = "no-string-errors"
+scope = "handler"
+visibility = "pub"                      # optional, default "pub"
+async = true                            # optional: only async (or only sync) fns
+pattern = "^Result<.*,\\s*String>$"
+message = "Return AppError, not String."
+severity = "error"                      # optional, default error
+```
+
+The two are a pair, like `[[require-attr]]` and `[[deny-attr]]`: they take the
+same keys and look at the same functions, and `[[require-return]]` (ALD008)
+reports a function whose return type does **not** match `pattern`, while
+`[[deny-return]]` (ALD012) reports one whose return type **does** match it. A
+deny report reads like this:
+
+```text
+ALD012 no-string-errors at src/handler/users.rs:12:14
+  error: Return AppError, not String.: `fn find` returns `Result<User, String>`, denied by `^Result<.*,\s*String>$`
 ```
 
 The return type is rendered from the AST and normalized before matching: no
-spaces around `<`, `>` and `::`, exactly one space after `,`. So
-`Result < Vec < u8 > , AppError >` is matched as `Result<Vec<u8>, AppError>`,
-and a function with no return type is matched as `()`. Free functions and
-impl/trait methods are checked; nested functions are not.
+spaces around `<`, `>` and `::`, none after `&`, exactly one space after `,`,
+and no `,` before a closing `>`. So `Result < Vec < u8 > , AppError >` is
+matched as `Result<Vec<u8>, AppError>`, `& 'static str` as `&'static str`, and
+a type that `rustfmt` folded over several lines, with a `,` after its last
+argument, as the same one-line type. A function with no return type is matched
+as `()`. Free functions and impl/trait methods are checked; nested functions
+are not.
+
+A type alias is not resolved: a function that returns `AppResult<User>` is
+matched as `AppResult<User>`, whatever `AppResult` stands for. Write the
+pattern for the name the code uses.
+
+## Field and Parameter Types
+
+```toml
+[[deny-type]]
+name = "typed-domain-values"
+scope = "domain"
+on = ["field", "param"]                 # optional: "field" | "param", default both
+names = "^(id|kind|mode|status|state)$|_(id|kind|mode|status|state)$"
+types = "^(Option<)?&?(String|str)>?$"
+message = "parse it once at the boundary: an enum for a closed set, a newtype for an id."
+severity = "error"                      # optional, default error
+```
+
+`[[deny-type]]` (ALD013) reports a named field or parameter whose **name**
+matches `names` **and** whose **type** matches `types`: a bare `String` for a
+value that has a domain type (an `id`, a `status`, a `kind`). Both are regexes
+and, like the others, may match anywhere in the text; anchor them with `^` and
+`$` for a whole-name or whole-type match. An invalid regex is a config error,
+reported with the key that holds it (`deny-type 'typed-domain-values'.names`).
+
+With this `src/domain/job.rs`:
+
+```rust
+pub struct Job {
+    pub id: String,
+    pub note: String,
+}
+
+pub fn find(job_id: &str) {}
+```
+
+```text
+ALD013 typed-domain-values at src/domain/job.rs:2:9
+  error: parse it once at the boundary: an enum for a closed set, a newtype for an id.: field `id` of `struct Job` is `String`
+ALD013 typed-domain-values at src/domain/job.rs:6:13
+  error: parse it once at the boundary: an enum for a closed set, a newtype for an id.: parameter `job_id` of `fn find` is `&str`
+```
+
+`on` picks where to look. `field` is a named field of a `struct`, a `union` or
+an `enum` variant; `param` is a named parameter of a function, an `impl` method
+or a `trait` method. Omit `on` to look at both; an empty `on` is a config error.
+The name is compared as written, without the `r#` of a raw
+identifier, and the field of an enum variant is reported with its variant
+(`` field `Created.id` of `enum Event` ``): `names` is matched against the field
+name alone.
+
+The type is rendered the way a return type is (see [Return Types](#return-types)),
+so `Option < String >` is `Option<String>` and `&str` has no space. The type is
+compared **as written**: the lifetime and the path stay, so `&'static str` and
+`std::string::String` do not match the `types` above, and a type alias is not
+resolved. With `type Id = String;`, a field `id: Id` is `Id`, and `Id` is what
+`types` sees. Write the regex for the spelling the code uses.
+
+What has no name to match is not looked at: the field of a tuple struct (so the
+newtype `struct JobId(String);` is the way out of this rule, not a hit), `self`,
+and a parameter that destructures a pattern (`(a, b): (u8, u8)`) or is `_`.
+The parameters of a closure and of a function in an `extern` block, and
+anything declared inside a function body, are not looked at either.
+
+**Suppressing it.** Rust does not accept an attribute on a field or on a
+parameter in this position, so `#[arch_lint::allow(..)]` goes on the item that
+declares it (the `struct`, the `enum`, the `fn`) or on an enclosing `mod`,
+`impl` or `trait`. A comment is read at the name: put
+`// arch-lint: allow(deny-type) reason="..."` at the end of the line that
+declares the field or the parameter, or on the line directly above it. A
+comment above the whole `struct` does not cover its fields. See
+[Suppression](suppression.md#declarative-rules).
+
+## Macro and Method Calls
+
+```toml
+[[deny-call]]
+name = "domain-is-silent"
+scope = "domain"                        # or files = [...]
+macros = ["println", "eprintln", "dbg"] # optional, default none
+methods = ["block_on"]                  # optional, default none
+message = "The domain does not print or block."
+severity = "error"                      # optional, default error
+```
+
+`[[deny-call]]` (ALD014) reports a call of a macro or a method whose name is on
+its list: "the domain does not print", "handlers do not block". It covers what
+`[[restrict-use]]` cannot, because a macro call and a method call are not paths
+that rule looks at. At least one of `macros` and `methods` is required; a block
+with neither is a config error.
+
+With this `src/domain/service.rs`:
+
+```rust
+pub fn run(handle: Handle) {
+    println!("running");
+    let seen = dbg!(1);
+    handle.block_on(fut);
+}
+```
+
+```text
+ALD014 domain-is-silent at src/domain/service.rs:2:5
+  error: The domain does not print or block.: `println!`
+ALD014 domain-is-silent at src/domain/service.rs:3:16
+  error: The domain does not print or block.: `dbg!`
+ALD014 domain-is-silent at src/domain/service.rs:4:12
+  error: The domain does not print or block.: `.block_on()`
+```
+
+`macros` is matched against the last segment of the macro's path, written
+without the `!`: `"println"` matches both `println!` and `std::println!`. A
+macro is found wherever it is written (as a statement, in an expression, or in
+an item, a type or a pattern) and is reported at that last segment. `methods`
+is matched against the method name alone and reported at the method name, as in
+`handle.block_on(fut)`. A name is one identifier, compared without the `r#` of a
+raw identifier. `"println!"`, `"std::println"` and `".block_on"` could never
+match, so each is a config error that names the entry
+(`deny-call 'domain-is-silent'.macros[0]`).
+
+**What it does not know.** The source does not say which type a receiver has,
+so a method of that name on any type is reported, your own types included.
+Put only distinctive names in `methods`: a name such as `get` or `map` would
+report most of the code. The inside of a macro is not read, so in
+`println!("{}", handle.block_on(fut))` only the `println!` is seen. A macro
+imported under another name (`use std::println as p;`, then `p!()`) is `p`, and
+`p` is not on the list. A function called by its path, such as
+`futures::executor::block_on(fut)` or `Handle::block_on(&handle, fut)`, is a
+path and not a method call: that is `[[restrict-use]]`'s.
+
+**Suppressing it.** `[[deny-call]]` is suppressed the way `[[restrict-use]]` is.
+`#[arch_lint::allow(..)]` on an enclosing `mod`, a free `fn`, an `impl` or a
+`trait` covers the calls inside it. A comment is read at the call: put
+`// arch-lint: allow(deny-call) reason="..."` at the end of the line of the
+call, or alone on the line directly above it. An attribute on a method inside
+an `impl` or a `trait` covers nothing, so put it on the `impl` or `trait`.
+Code under `#[cfg(test)]` is checked too. See
+[Suppression](suppression.md#declarative-rules).
 
 ## Crate Preference Enforcement
 

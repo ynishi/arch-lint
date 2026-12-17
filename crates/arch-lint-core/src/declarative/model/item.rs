@@ -147,9 +147,83 @@ impl VisibilityFilter {
     }
 }
 
+/// Which functions a return-type rule checks, by visibility and asyncness.
+///
+/// Shared by `[[require-return]]` and `[[deny-return]]`, so that both read
+/// `visibility` and `async` the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FnSelector {
+    visibility: VisibilityFilter,
+    asyncness: Option<bool>,
+}
+
+impl FnSelector {
+    /// Creates a selector.
+    ///
+    /// `asyncness` restricts it to `async` (`Some(true)`) or non-`async`
+    /// (`Some(false)`) functions; `None` selects both.
+    #[must_use]
+    pub fn new(visibility: VisibilityFilter, asyncness: Option<bool>) -> Self {
+        Self {
+            visibility,
+            asyncness,
+        }
+    }
+
+    /// Returns the visibility filter.
+    #[must_use]
+    pub fn visibility(self) -> VisibilityFilter {
+        self.visibility
+    }
+
+    /// Returns the asyncness filter.
+    #[must_use]
+    pub fn asyncness(self) -> Option<bool> {
+        self.asyncness
+    }
+
+    /// Returns whether a function with the given asyncness is selected.
+    #[must_use]
+    pub fn matches_asyncness(self, is_async: bool) -> bool {
+        self.asyncness.is_none_or(|want| want == is_async)
+    }
+
+    /// Returns whether a function with the given visibility and asyncness is
+    /// selected.
+    #[must_use]
+    pub fn selects(self, is_pub: bool, is_async: bool) -> bool {
+        self.visibility.matches(is_pub) && self.matches_asyncness(is_async)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fn_selector_selects_by_visibility_and_asyncness() {
+        let any = FnSelector::new(VisibilityFilter::Any, None);
+        assert!(any.selects(false, false));
+        assert!(any.selects(true, true));
+
+        let pub_async = FnSelector::new(VisibilityFilter::Pub, Some(true));
+        assert!(pub_async.selects(true, true));
+        assert!(!pub_async.selects(false, true));
+        assert!(!pub_async.selects(true, false));
+
+        let sync = FnSelector::new(VisibilityFilter::Any, Some(false));
+        assert!(sync.selects(false, false));
+        assert!(!sync.selects(false, true));
+    }
+
+    #[test]
+    fn fn_selector_exposes_its_filters() {
+        let selector = FnSelector::new(VisibilityFilter::Pub, Some(false));
+        assert_eq!(selector.visibility(), VisibilityFilter::Pub);
+        assert_eq!(selector.asyncness(), Some(false));
+        assert!(selector.matches_asyncness(false));
+        assert!(!selector.matches_asyncness(true));
+    }
 
     #[test]
     fn item_kind_parse_roundtrip() {
