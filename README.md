@@ -129,7 +129,7 @@ attributes, cycles, allow-lists, and
 arch-lint is designed to work as a guardrail for AI-generated code. Since `check!()` integrates into `cargo test`, any AI coding workflow that runs tests automatically gets arch-lint enforcement for free:
 
 - **Claude Code / Cursor / Copilot** — AI runs `cargo test` as part of its feedback loop; arch-lint violations surface immediately
-- **CI/CD** — AI-generated PRs are checked by the same rules as human PRs
+- **CI/CD** — AI-generated PRs are checked by the same rules as human PRs, or by stricter ones for that job alone with `check --preset strict --fail-on warning` ([docs/cli.md](docs/cli.md#stricter-in-one-place))
 - **CLAUDE.md / .cursorrules** — Point the AI at `arch-lint.toml` to explain project constraints upfront
 
 The goal: the AI learns from the same rule set that humans follow, and neither needs to remember past review feedback.

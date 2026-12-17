@@ -14,6 +14,7 @@
 //! arch-lint check --format sarif                         # SARIF 2.1.0 for code scanning
 //! arch-lint check --baseline <PATH> --update-baseline   # (re)write a baseline
 //! arch-lint check --baseline <PATH>                      # report only new violations
+//! arch-lint check --preset strict --fail-on warning      # stricter for this run only
 //! arch-lint list-rules [--json]
 //! arch-lint schema [--out <PATH>]
 //! arch-lint init
@@ -26,8 +27,11 @@
 //! error). `check --exit-zero` reports violations but exits `0`.
 
 use anyhow::Result;
+use arch_lint::rules::Preset;
 use arch_lint::session::ConfigSource;
+use arch_lint_core::Severity;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use commands::check::Overrides;
 use commands::Outcome;
 use std::ffi::OsString;
 use std::io::IsTerminal;
@@ -114,6 +118,16 @@ enum Commands {
         /// a new one is intentionally added to the baseline.
         #[arg(long, requires = "baseline")]
         update_baseline: bool,
+
+        /// Rule set to run, instead of `preset` in the configuration file:
+        /// recommended, strict or minimal (syn engine only).
+        #[arg(long, conflicts_with = "rules")]
+        preset: Option<Preset>,
+
+        /// Lowest severity that fails the run, instead of `fail_on` in the
+        /// configuration file: error, warning or info (syn engine only).
+        #[arg(long)]
+        fail_on: Option<Severity>,
     },
 
     /// List available rules
@@ -295,9 +309,12 @@ fn run(cli: Cli) -> Result<Outcome> {
             exit_zero,
             baseline,
             update_baseline,
+            preset,
+            fail_on,
         } => {
             let source = ConfigSource::resolve(&path, cli.config.as_deref());
             let engine = engine.unwrap_or_else(|| detect_engine(&source));
+            let overrides = Overrides { preset, fail_on };
             let outcome = match engine {
                 EngineHint::Syn => commands::check::run(
                     &path,
@@ -307,10 +324,11 @@ fn run(cli: Cli) -> Result<Outcome> {
                     &source,
                     baseline.as_deref(),
                     update_baseline,
+                    overrides,
                 )?,
                 EngineHint::Ts => {
-                    if baseline.is_some() {
-                        anyhow::bail!("--baseline is only supported by the syn engine");
+                    if let Some(flag) = syn_only_flag(baseline.is_some(), overrides) {
+                        anyhow::bail!("{flag} is only supported by the syn engine");
                     }
                     commands::check_ts::run(&path, format, &source)?
                 }
@@ -329,6 +347,23 @@ fn run(cli: Cli) -> Result<Outcome> {
             let source = ConfigSource::resolve(&path, cli.config.as_deref());
             commands::graph::run(&path, format.into(), &source)
         }
+    }
+}
+
+/// Names the first `check` flag the tree-sitter engine cannot honour, if any
+/// was given.
+///
+/// The tree-sitter engine has no baseline, preset or `fail_on`, so a flag
+/// that would silently change nothing is refused instead.
+fn syn_only_flag(baseline: bool, overrides: Overrides) -> Option<&'static str> {
+    if baseline {
+        Some("--baseline")
+    } else if overrides.preset.is_some() {
+        Some("--preset")
+    } else if overrides.fail_on.is_some() {
+        Some("--fail-on")
+    } else {
+        None
     }
 }
 
@@ -369,7 +404,32 @@ pub(crate) fn has_layers_table(content: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::has_layers_table;
+    use super::{has_layers_table, syn_only_flag, Overrides};
+    use arch_lint::rules::Preset;
+    use arch_lint_core::Severity;
+
+    #[test]
+    fn syn_only_flag_is_none_without_a_flag() {
+        assert_eq!(syn_only_flag(false, Overrides::default()), None);
+    }
+
+    #[test]
+    fn syn_only_flag_names_each_flag() {
+        let preset = Overrides {
+            preset: Some(Preset::Strict),
+            ..Overrides::default()
+        };
+        let fail_on = Overrides {
+            fail_on: Some(Severity::Warning),
+            ..Overrides::default()
+        };
+        assert_eq!(
+            syn_only_flag(true, Overrides::default()),
+            Some("--baseline")
+        );
+        assert_eq!(syn_only_flag(false, preset), Some("--preset"));
+        assert_eq!(syn_only_flag(false, fail_on), Some("--fail-on"));
+    }
 
     #[test]
     fn detects_real_layers_table() {

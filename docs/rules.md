@@ -533,4 +533,6 @@ Use presets for quick configuration:
 Declarative rules from `arch-lint.toml` always run in addition to the preset.
 Per-rule options under `[rules.<name>]` override the preset defaults, and
 `exclude_files` skips a rule for matching files (globs relative to the analyzer root).
+To pick a different preset for one run only, use `check --preset`
+(see [cli.md](cli.md)).
 
