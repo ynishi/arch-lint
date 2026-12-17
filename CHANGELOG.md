@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-17
+
 ### Added
 
 - **`no-blanket-allow` (AL014) reports a crate- or module-wide `#![allow(..)]`
@@ -1152,7 +1154,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Allow directives via attributes and inline comments
 - Comprehensive test coverage
 
-[Unreleased]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.12.0...HEAD
+[Unreleased]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.13.0...HEAD
+[0.13.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.12.0...arch-lint-v0.13.0
 [0.12.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.11.0...arch-lint-v0.12.0
 [0.11.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.10.0...arch-lint-v0.11.0
 [0.10.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.9.0...arch-lint-v0.10.0
