@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-17
+
+### Changed
+
+- **`Cargo.lock` uses serde 1.0.230.** 0.13.0 was released with serde 1.0.229
+  (and `serde_core` and `serde_derive` of the same version), which is yanked on
+  crates.io. This reaches the prebuilt binaries and `cargo install --locked
+  arch-lint-cli`, which take their versions from the lock file. The rules,
+  their options and the public API are those of 0.13.0.
+
 ## [0.13.0] - 2026-12-17
 
 ### Added
@@ -1154,7 +1164,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Allow directives via attributes and inline comments
 - Comprehensive test coverage
 
-[Unreleased]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.13.0...HEAD
+[Unreleased]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.13.1...HEAD
+[0.13.1]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.13.0...arch-lint-v0.13.1
 [0.13.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.12.0...arch-lint-v0.13.0
 [0.12.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.11.0...arch-lint-v0.12.0
 [0.11.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.10.0...arch-lint-v0.11.0
