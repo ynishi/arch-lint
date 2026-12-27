@@ -22,17 +22,17 @@
 //! Vec<RuleBox>               Vec<ProjectRuleBox>        graph::ScopeGraph → ProjectContext
 //! ```
 //!
-//! [`load_rules_from_toml`](crate::declarative::load_rules_from_toml) is the
+//! [`load_rules_from_toml`] is the
 //! one-call form of the left column. The middle column is `[[acyclic]]`
 //! (ALD009), `[[independent]]` (ALD010) and `[[allow-dep]]` (ALD011), the
 //! three rule kinds that run once per project rather than once per file —
-//! [`create_project_rules_shared`](crate::declarative::create_project_rules_shared)
+//! [`create_project_rules_shared`]
 //! builds them the same way
-//! [`create_rules_shared`](crate::declarative::create_rules_shared) builds
+//! [`create_rules_shared`] builds
 //! the per-file rules. The right column is the
-//! scope dependency graph ([`graph`](crate::declarative::graph)): the
+//! scope dependency graph ([`graph`]): the
 //! analyzer gets the same
-//! [`model::DeclarativeConfig`](crate::declarative::model::DeclarativeConfig)
+//! [`model::DeclarativeConfig`]
 //! through [`AnalyzerBuilder::declarative`](crate::AnalyzerBuilder::declarative),
 //! collects scope-crossing references while it runs the per-file rules, and
 //! hands the graph to the project rules through
