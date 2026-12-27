@@ -55,14 +55,19 @@ menu:
       name: API
       url: https://docs.rs/arch-lint/latest/arch_lint/
       weight: 4
+    # The posts about arch-lint on the author's blog, which is a separate site.
+    - identifier: blog
+      name: Blog
+      url: https://ynishi.github.io/tags/arch-lint/
+      weight: 5
     - identifier: search
       name: Search
-      weight: 5
+      weight: 6
       params:
         type: search
     - identifier: github
       name: GitHub
-      weight: 6
+      weight: 7
       url: https://github.com/ynishi/arch-lint
       params:
         icon: github
