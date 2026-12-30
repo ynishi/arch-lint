@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-30
+
+### Fixed
+
+- **Each published crate now carries the README**, so crates.io shows one.
+
 ## [0.13.1] - 2026-12-17
 
 ### Changed
@@ -1164,7 +1170,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Allow directives via attributes and inline comments
 - Comprehensive test coverage
 
-[Unreleased]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.13.1...HEAD
+[Unreleased]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.13.2...HEAD
+[0.13.2]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.13.1...arch-lint-v0.13.2
 [0.13.1]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.13.0...arch-lint-v0.13.1
 [0.13.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.12.0...arch-lint-v0.13.0
 [0.12.0]: https://github.com/ynishi/arch-lint/compare/arch-lint-v0.11.0...arch-lint-v0.12.0
