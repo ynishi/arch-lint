@@ -1,5 +1,6 @@
 [package]
 name = "arch-lint"
+readme = "../../README.md"
 description = "AST-based architecture linter for Rust - catches what code review misses"
 version.workspace = true
 edition.workspace = true

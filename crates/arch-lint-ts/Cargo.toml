@@ -1,5 +1,6 @@
 [package]
 name = "arch-lint-ts"
+readme = "../../README.md"
 description = "Tree-sitter based cross-language architecture linter"
 version.workspace = true
 edition.workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "arch-lint-cli"
+readme = "../../README.md"
 description = "CLI tool for arch-lint architecture linter"
 version.workspace = true
 edition.workspace = true

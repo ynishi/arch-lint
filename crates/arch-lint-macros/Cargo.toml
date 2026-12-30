@@ -1,5 +1,6 @@
 [package]
 name = "arch-lint-macros"
+readme = "../../README.md"
 description = "Procedural macros for arch-lint rule definitions"
 version.workspace = true
 edition.workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "arch-lint-core"
+readme = "../../README.md"
 description = "Core framework for architecture linting - traits, types, and analyzer"
 version.workspace = true
 edition.workspace = true

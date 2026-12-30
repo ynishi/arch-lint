@@ -1,5 +1,6 @@
 [package]
 name = "arch-lint-rules"
+readme = "../../README.md"
 description = "Built-in lint rules for arch-lint"
 version.workspace = true
 edition.workspace = true
